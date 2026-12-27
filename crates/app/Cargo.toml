@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cpal = "0.18.2"
+foss-daw-engine = { version = "0.1.0", path = "../engine" }
