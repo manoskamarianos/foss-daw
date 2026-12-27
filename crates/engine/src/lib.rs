@@ -33,4 +33,24 @@ mod tests {
             assert!((-1.0..=1.0).contains(&s));
         }
     }
+
+    #[test]
+    fn produces_the_right_pitch() {
+        let mut sine = Sine::new(440.0, 48_000.0);
+        let mut previous = sine.next_sample();
+        let mut cycles = 0;
+
+        for _ in 1..48_000 {
+            let current = sine.next_sample();
+            if previous < 0.0 && current >= 0.0 {
+                cycles += 1;
+            }
+            previous = current;
+        }
+
+        assert!(
+            (439..=441).contains(&cycles),
+            "expected about 440 cycles, got {cycles}"
+        );
+    }
 }
