@@ -74,6 +74,11 @@ impl Track {
         self
     }
 
+    pub fn with_gain(mut self, gain: f32) -> Self {
+        self.gain = gain;
+        self
+    }
+
     fn next_frame(&mut self) -> (f32, f32) {
         let sample = self.source.next_sample() * self.gain;
         let angle = (self.pan + 1.0) * FRAC_PI_4;
@@ -87,6 +92,8 @@ pub enum Command {
     Stop,
     SetTempo(f64),
     SetTracks(Vec<Track>),
+    SetGain { track: usize, gain: f32 },
+    SetPan { track: usize, pan: f32 },
 }
 
 pub struct EngineHandle {
@@ -151,6 +158,16 @@ impl Engine {
                         std::mem::forget(old);
                     }
                 }
+                Command::SetGain { track, gain } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.gain = gain;
+                    }
+                }
+                Command::SetPan { track, pan } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.pan = pan;
+                    }
+                }
             }
         }
 
@@ -180,10 +197,6 @@ impl Engine {
         }
         buffer
     }
-
-    pub fn add_track(&mut self, track: Track) {
-        self.tracks.push(track);
-    }
 }
 
 fn write_frame(frame: &mut [f32], left: f32, right: f32) {
@@ -201,6 +214,9 @@ fn write_frame(frame: &mut [f32], left: f32, right: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[global_allocator]
+    static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
     #[test]
     fn starts_at_zero_and_stays_in_range() {
@@ -280,5 +296,31 @@ mod tests {
             handle.garbage.pop().is_ok(),
             "old tracks were not sent back"
         );
+    }
+
+    #[test]
+    fn process_never_allocates() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let mut buffer = vec![0.0; 512 * 2];
+        let tracks = |n: usize| {
+            (0..n)
+                .map(|_| Track::new(Sine::new(220.0, 48_000.0)))
+                .collect::<Vec<_>>()
+        };
+
+        handle.send(Command::Play).unwrap();
+        handle.send(Command::SetTracks(tracks(2))).unwrap();
+        handle
+            .send(Command::SetGain {
+                track: 0,
+                gain: 0.5,
+            })
+            .unwrap();
+        assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
+
+        handle.send(Command::SetTracks(tracks(3))).unwrap();
+        assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
+
+        handle.collect_garbage();
     }
 }
