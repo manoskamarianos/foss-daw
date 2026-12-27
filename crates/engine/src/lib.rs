@@ -1,4 +1,4 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_4, TAU};
 
 pub struct Sine {
     phase: f32,
@@ -54,54 +54,122 @@ impl Transport {
     }
 }
 
+pub struct Track {
+    source: Sine,
+    gain: f32,
+    pan: f32,
+}
+
+impl Track {
+    pub fn new(source: Sine) -> Self {
+        Self {
+            source,
+            gain: 0.2,
+            pan: 0.0,
+        }
+    }
+
+    pub fn with_pan(mut self, pan: f32) -> Self {
+        self.pan = pan;
+        self
+    }
+
+    fn next_frame(&mut self) -> (f32, f32) {
+        let sample = self.source.next_sample() * self.gain;
+        let angle = (self.pan + 1.0) * FRAC_PI_4;
+        (sample * angle.cos(), sample * angle.sin())
+    }
+}
+
 pub enum Command {
     SetFrequency(f32),
     Play,
     Stop,
     SetTempo(f64),
+    SetTracks(Vec<Track>),
 }
 
-pub fn command_queue(capacity: usize) -> (rtrb::Producer<Command>, rtrb::Consumer<Command>) {
-    rtrb::RingBuffer::new(capacity)
+pub struct EngineHandle {
+    commands: rtrb::Producer<Command>,
+    garbage: rtrb::Consumer<Vec<Track>>,
+}
+
+impl EngineHandle {
+    pub fn send(&mut self, command: Command) -> Result<(), &'static str> {
+        self.commands
+            .push(command)
+            .map_err(|_| "command queue is full")
+    }
+
+    pub fn collect_garbage(&mut self) {
+        while let Ok(old) = self.garbage.pop() {
+            drop(old);
+        }
+    }
 }
 
 pub struct Engine {
-    sine: Sine,
+    click: Sine,
     commands: rtrb::Consumer<Command>,
     transport: Transport,
+    tracks: Vec<Track>,
+    garbage: rtrb::Producer<Vec<Track>>,
 }
 
 impl Engine {
-    pub fn new(sample_rate: f32, commands: rtrb::Consumer<Command>) -> Self {
-        Self {
-            sine: Sine::new(440.0, sample_rate),
+    pub fn new(sample_rate: f32) -> (Self, EngineHandle) {
+        let (command_tx, command_rx) = rtrb::RingBuffer::new(64);
+        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(64);
+
+        let engine = Self {
+            click: Sine::new(440.0, sample_rate),
             transport: Transport::new(sample_rate as f64),
-            commands,
-        }
+            tracks: Vec::new(),
+            commands: command_rx,
+            garbage: garbage_tx,
+        };
+        let handle = EngineHandle {
+            commands: command_tx,
+            garbage: garbage_rx,
+        };
+        (engine, handle)
     }
 
     pub fn process(&mut self, buffer: &mut [f32], channels: usize) {
         while let Ok(command) = self.commands.pop() {
             match command {
-                Command::SetFrequency(frequency) => self.sine.set_frequency(frequency),
+                Command::SetFrequency(frequency) => self.click.set_frequency(frequency),
                 Command::Play => self.transport.playing = true,
                 Command::Stop => {
                     self.transport.playing = false;
                     self.transport.position = 0;
                 }
                 Command::SetTempo(bpm) => self.transport.tempo = bpm,
+                Command::SetTracks(tracks) => {
+                    let old = std::mem::replace(&mut self.tracks, tracks);
+                    if let Err(rtrb::PushError::Full(old)) = self.garbage.push(old) {
+                        std::mem::forget(old);
+                    }
+                }
             }
         }
 
         for frame in buffer.chunks_mut(channels) {
-            let mut sample = 0.0;
+            let (mut left, mut right) = (0.0, 0.0);
             if self.transport.playing {
+                for track in &mut self.tracks {
+                    let (l, r) = track.next_frame();
+                    left += l;
+                    right += r;
+                }
                 if self.transport.is_on_beat() {
-                    sample = self.sine.next_sample() * 0.2;
+                    let click = self.click.next_sample() * 0.2;
+                    left += click;
+                    right += click;
                 }
                 self.transport.position += 1;
             }
-            frame.fill(sample);
+            write_frame(frame, left, right);
         }
     }
 
@@ -111,6 +179,22 @@ impl Engine {
             self.process(block, channels);
         }
         buffer
+    }
+
+    pub fn add_track(&mut self, track: Track) {
+        self.tracks.push(track);
+    }
+}
+
+fn write_frame(frame: &mut [f32], left: f32, right: f32) {
+    match frame {
+        [mono] => *mono = (left + right) * 0.5,
+        [l, r, rest @ ..] => {
+            *l = left;
+            *r = right;
+            rest.fill(0.0);
+        }
+        [] => {}
     }
 }
 
@@ -150,10 +234,9 @@ mod tests {
 
     #[test]
     fn render_fills_both_channels_equally() {
-        let (mut commands, receiver) = command_queue(8);
-        let mut engine = Engine::new(48_000.0, receiver);
+        let (mut engine, mut handle) = Engine::new(48_000.0);
 
-        commands.push(Command::Play).unwrap();
+        handle.send(Command::Play).unwrap();
 
         let audio = engine.render(48_000, 2);
 
@@ -166,9 +249,9 @@ mod tests {
 
     #[test]
     fn metronome_beeps_once_per_beat() {
-        let (mut commands, receiver) = command_queue(8);
-        let mut engine = Engine::new(48_000.0, receiver);
-        commands.push(Command::Play).unwrap();
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+
+        handle.send(Command::Play).unwrap();
 
         let audio = engine.render(96_000, 1);
 
@@ -182,5 +265,20 @@ mod tests {
             was_silent = silent;
         }
         assert_eq!(beeps, 4);
+    }
+
+    #[test]
+    fn swapped_out_tracks_come_back_to_be_freed() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let new_tracks = vec![Track::new(Sine::new(220.0, 48_000.0))];
+        handle.send(Command::SetTracks(new_tracks)).unwrap();
+
+        engine.render(512, 2);
+
+        assert_eq!(engine.tracks.len(), 1);
+        assert!(
+            handle.garbage.pop().is_ok(),
+            "old tracks were not sent back"
+        );
     }
 }

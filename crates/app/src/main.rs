@@ -1,6 +1,6 @@
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use foss_daw_engine::{Command, Engine, command_queue};
+use foss_daw_engine::{Command, Engine, Sine, Track};
 
 fn list_output_devices(host: &cpal::Host) -> Result<(), Box<dyn std::error::Error>> {
     for device in host.output_devices()? {
@@ -29,11 +29,8 @@ fn render_to_wav(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let sample_rate = 48_000;
     let channels = 2;
 
-    let (mut commands, receiver) = command_queue(8);
-    let mut engine = Engine::new(sample_rate as f32, receiver);
-    commands
-        .push(Command::Play)
-        .map(|_| "command queue is full")?;
+    let (mut engine, mut handle) = Engine::new(48_000.0);
+    handle.send(Command::Play)?;
 
     let audio = engine.render(sample_rate as usize * 2, channels);
 
@@ -89,8 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let channels = config.channels as usize;
 
-    let (mut commands, receiver) = command_queue(64);
-    let mut engine = Engine::new(config.sample_rate as f32, receiver);
+    let (mut engine, mut handle) = Engine::new(48_000.0);
+
+    let sample_rate = config.sample_rate as f32;
+    engine.add_track(Track::new(Sine::new(220.0, sample_rate)).with_pan(-1.0));
+    engine.add_track(Track::new(Sine::new(330.0, sample_rate)).with_pan(1.0));
 
     let stream = device.build_output_stream(
         config,
@@ -129,9 +129,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        if commands.push(command).is_err() {
-            eprintln!("command queue is full");
+        if let Err(err) = handle.send(command) {
+            eprintln!("{err}");
         }
+        handle.collect_garbage();
     }
 
     Ok(())
