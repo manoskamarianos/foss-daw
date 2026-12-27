@@ -58,6 +58,14 @@ impl Engine {
             frame.fill(self.sine.next_sample() * 0.2);
         }
     }
+
+    pub fn render(&mut self, frames: usize, channels: usize) -> Vec<f32> {
+        let mut buffer = vec![0.0; frames * channels];
+        for block in buffer.chunks_mut(512 * channels) {
+            self.process(block, channels);
+        }
+        buffer
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +100,19 @@ mod tests {
             (439..=441).contains(&cycles),
             "expected about 440 cycles, got {cycles}"
         );
+    }
+
+    #[test]
+    fn render_fills_both_channels_equally() {
+        let (_commands, receiver) = command_queue(8);
+        let mut engine = Engine::new(48_000.0, receiver);
+
+        let audio = engine.render(48_000, 2);
+
+        assert_eq!(audio.len(), 96_000);
+        assert!(audio.iter().any(|&s| s != 0.0), "output is silent");
+        for frame in audio.chunks(2) {
+            assert_eq!(frame[0], frame[1]);
+        }
     }
 }

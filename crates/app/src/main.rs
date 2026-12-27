@@ -25,7 +25,35 @@ fn arg_value(name: &str) -> Option<String> {
     None
 }
 
+fn render_to_wav(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let sample_rate = 48_000;
+    let channels = 2;
+
+    let (_commands, receiver) = command_queue(8);
+    let mut engine = Engine::new(sample_rate as f32, receiver);
+    let audio = engine.render(sample_rate as usize * 2, channels);
+
+    let spec = hound::WavSpec {
+        channels: channels as u16,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for sample in audio {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+
+    println!("Rendered 2 seconds to {path}");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = arg_value("--render") {
+        return render_to_wav(&path);
+    }
+
     let host = cpal::default_host();
     if std::env::args().any(|arg| arg == "--list-devices") {
         return list_output_devices(&host);
