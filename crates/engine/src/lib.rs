@@ -3,6 +3,7 @@ use std::f32::consts::TAU;
 pub struct Sine {
     phase: f32,
     increment: f32,
+    sample_rate: f32,
 }
 
 impl Sine {
@@ -10,6 +11,7 @@ impl Sine {
         Self {
             phase: 0.0,
             increment: frequency / sample_rate,
+            sample_rate,
         }
     }
 
@@ -18,6 +20,18 @@ impl Sine {
         self.phase = (self.phase + self.increment).fract();
         sample
     }
+
+    pub fn set_frequency(&mut self, frequency: f32) {
+        self.increment = frequency / self.sample_rate;
+    }
+}
+
+pub enum Command {
+    SetFrequency(f32),
+}
+
+pub fn command_queue(capacity: usize) -> (rtrb::Producer<Command>, rtrb::Consumer<Command>) {
+    rtrb::RingBuffer::new(capacity)
 }
 
 #[cfg(test)]
