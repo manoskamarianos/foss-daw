@@ -26,8 +26,39 @@ impl Sine {
     }
 }
 
+pub struct Transport {
+    playing: bool,
+    position: u64,
+    tempo: f64,
+    sample_rate: f64,
+}
+
+impl Transport {
+    pub fn new(sample_rate: f64) -> Self {
+        Self {
+            playing: false,
+            position: 0,
+            tempo: 120.0,
+            sample_rate,
+        }
+    }
+
+    pub fn position_in_beats(&self) -> f64 {
+        self.position as f64 / self.sample_rate * self.tempo / 60.0
+    }
+
+    fn is_on_beat(&self) -> bool {
+        let framse_per_beat = self.sample_rate * 60.0 / self.tempo;
+        let offset = self.position as f64 % framse_per_beat;
+        offset < self.sample_rate * 0.05
+    }
+}
+
 pub enum Command {
     SetFrequency(f32),
+    Play,
+    Stop,
+    SetTempo(f64),
 }
 
 pub fn command_queue(capacity: usize) -> (rtrb::Producer<Command>, rtrb::Consumer<Command>) {
@@ -37,12 +68,14 @@ pub fn command_queue(capacity: usize) -> (rtrb::Producer<Command>, rtrb::Consume
 pub struct Engine {
     sine: Sine,
     commands: rtrb::Consumer<Command>,
+    transport: Transport,
 }
 
 impl Engine {
     pub fn new(sample_rate: f32, commands: rtrb::Consumer<Command>) -> Self {
         Self {
             sine: Sine::new(440.0, sample_rate),
+            transport: Transport::new(sample_rate as f64),
             commands,
         }
     }
@@ -51,11 +84,24 @@ impl Engine {
         while let Ok(command) = self.commands.pop() {
             match command {
                 Command::SetFrequency(frequency) => self.sine.set_frequency(frequency),
+                Command::Play => self.transport.playing = true,
+                Command::Stop => {
+                    self.transport.playing = false;
+                    self.transport.position = 0;
+                }
+                Command::SetTempo(bpm) => self.transport.tempo = bpm,
             }
         }
 
         for frame in buffer.chunks_mut(channels) {
-            frame.fill(self.sine.next_sample() * 0.2);
+            let mut sample = 0.0;
+            if self.transport.playing {
+                if self.transport.is_on_beat() {
+                    sample = self.sine.next_sample() * 0.2;
+                }
+                self.transport.position += 1;
+            }
+            frame.fill(sample);
         }
     }
 
@@ -104,8 +150,10 @@ mod tests {
 
     #[test]
     fn render_fills_both_channels_equally() {
-        let (_commands, receiver) = command_queue(8);
+        let (mut commands, receiver) = command_queue(8);
         let mut engine = Engine::new(48_000.0, receiver);
+
+        commands.push(Command::Play).unwrap();
 
         let audio = engine.render(48_000, 2);
 
@@ -114,5 +162,25 @@ mod tests {
         for frame in audio.chunks(2) {
             assert_eq!(frame[0], frame[1]);
         }
+    }
+
+    #[test]
+    fn metronome_beeps_once_per_beat() {
+        let (mut commands, receiver) = command_queue(8);
+        let mut engine = Engine::new(48_000.0, receiver);
+        commands.push(Command::Play).unwrap();
+
+        let audio = engine.render(96_000, 1);
+
+        let mut beeps = 0;
+        let mut was_silent = true;
+        for &sample in &audio {
+            let silent = sample == 0.0;
+            if was_silent && !silent {
+                beeps += 1;
+            }
+            was_silent = silent;
+        }
+        assert_eq!(beeps, 4);
     }
 }

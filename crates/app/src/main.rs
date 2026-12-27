@@ -29,8 +29,12 @@ fn render_to_wav(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let sample_rate = 48_000;
     let channels = 2;
 
-    let (_commands, receiver) = command_queue(8);
+    let (mut commands, receiver) = command_queue(8);
     let mut engine = Engine::new(sample_rate as f32, receiver);
+    commands
+        .push(Command::Play)
+        .map(|_| "command queue is full")?;
+
     let audio = engine.render(sample_rate as usize * 2, channels);
 
     let spec = hound::WavSpec {
@@ -103,15 +107,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if input == "q" {
             break;
         }
-
-        match input.parse::<f32>() {
-            Ok(frequency) if frequency > 0.0 => {
-                if commands.push(Command::SetFrequency(frequency)).is_err() {
-                    eprintln!("command queue is full");
+        let command = if input == "play" {
+            Command::Play
+        } else if input == "stop" {
+            Command::Stop
+        } else if let Some(bpm) = input.strip_prefix("bpm ") {
+            match bpm.parse::<f64>() {
+                Ok(bpm) if bpm > 0.0 => Command::SetTempo(bpm),
+                _ => {
+                    eprintln!("not a valid tempo: {bpm}");
+                    continue;
                 }
             }
-            _ => eprintln!("not a valid frequency: {input}"),
+        } else {
+            match input.parse::<f32>() {
+                Ok(frequency) if frequency > 0.0 => Command::SetFrequency(frequency),
+                _ => {
+                    eprintln!("unknown command: {input}");
+                    continue;
+                }
+            }
+        };
+
+        if commands.push(command).is_err() {
+            eprintln!("command queue is full");
         }
     }
+
     Ok(())
 }
