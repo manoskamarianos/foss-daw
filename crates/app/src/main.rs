@@ -1,6 +1,6 @@
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use foss_daw_engine::{Command, Sine, command_queue};
+use foss_daw_engine::{Command, Engine, command_queue};
 
 fn list_output_devices(host: &cpal::Host) -> Result<(), Box<dyn std::error::Error>> {
     for device in host.output_devices()? {
@@ -56,23 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let channels = config.channels as usize;
-    let mut sine = Sine::new(440.0, config.sample_rate as f32);
 
-    let (mut commands, mut receiver) = command_queue(64);
+    let (mut commands, receiver) = command_queue(64);
+    let mut engine = Engine::new(config.sample_rate as f32, receiver);
 
     let stream = device.build_output_stream(
         config,
-        move |data: &mut [f32], _| {
-            while let Ok(command) = receiver.pop() {
-                match command {
-                    Command::SetFrequency(frequency) => sine.set_frequency(frequency),
-                }
-            }
-            for frame in data.chunks_mut(channels) {
-                let sample = sine.next_sample() * 0.2;
-                frame.fill(sample);
-            }
-        },
+        move |data: &mut [f32], _| engine.process(data, channels),
         |err| eprintln!("audio error: {err}"),
         None,
     )?;

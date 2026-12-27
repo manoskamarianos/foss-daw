@@ -34,6 +34,32 @@ pub fn command_queue(capacity: usize) -> (rtrb::Producer<Command>, rtrb::Consume
     rtrb::RingBuffer::new(capacity)
 }
 
+pub struct Engine {
+    sine: Sine,
+    commands: rtrb::Consumer<Command>,
+}
+
+impl Engine {
+    pub fn new(sample_rate: f32, commands: rtrb::Consumer<Command>) -> Self {
+        Self {
+            sine: Sine::new(440.0, sample_rate),
+            commands,
+        }
+    }
+
+    pub fn process(&mut self, buffer: &mut [f32], channels: usize) {
+        while let Ok(command) = self.commands.pop() {
+            match command {
+                Command::SetFrequency(frequency) => self.sine.set_frequency(frequency),
+            }
+        }
+
+        for frame in buffer.chunks_mut(channels) {
+            frame.fill(self.sine.next_sample() * 0.2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
