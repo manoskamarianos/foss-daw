@@ -1,5 +1,10 @@
 use std::f32::consts::{FRAC_PI_4, TAU};
 
+/// Represents a Sine wave
+///
+/// Phase represents where you are in the wave, increment
+/// how far the phase moves per sample, and sample rate is
+/// the samples per second
 pub struct Sine {
     phase: f32,
     increment: f32,
@@ -15,17 +20,20 @@ impl Sine {
         }
     }
 
+    /// Returns the current sample and advances the phase.
     pub fn next_sample(&mut self) -> f32 {
         let sample = (self.phase * TAU).sin();
         self.phase = (self.phase + self.increment).fract();
         sample
     }
 
+    /// Changes the frequency.
     pub fn set_frequency(&mut self, frequency: f32) {
         self.increment = frequency / self.sample_rate;
     }
 }
 
+/// Whether playback is running, where it is, and the tempo.
 pub struct Transport {
     playing: bool,
     position: u64,
@@ -43,17 +51,20 @@ impl Transport {
         }
     }
 
+    /// Converts the position from frames to beats, using the current tempo.
     pub fn position_in_beats(&self) -> f64 {
         self.position as f64 / self.sample_rate * self.tempo / 60.0
     }
 
+    /// True during the first 50 ms of each beat, when the metronome sounds.
     fn is_on_beat(&self) -> bool {
-        let framse_per_beat = self.sample_rate * 60.0 / self.tempo;
-        let offset = self.position as f64 % framse_per_beat;
+        let frames_per_beat = self.sample_rate * 60.0 / self.tempo;
+        let offset = self.position as f64 % frames_per_beat;
         offset < self.sample_rate * 0.05
     }
 }
 
+/// A single audio track
 pub struct Track {
     source: Sine,
     gain: f32,
@@ -69,16 +80,19 @@ impl Track {
         }
     }
 
+    /// Sets the pan when building a track.
     pub fn with_pan(mut self, pan: f32) -> Self {
         self.pan = pan;
         self
     }
 
+    /// Sets the gain when building a track.
     pub fn with_gain(mut self, gain: f32) -> Self {
         self.gain = gain;
         self
     }
 
+    /// Returns the next (left, right) sample pair, with gain and panning applied.
     fn next_frame(&mut self) -> (f32, f32) {
         let sample = self.source.next_sample() * self.gain;
         let angle = (self.pan + 1.0) * FRAC_PI_4;
@@ -86,6 +100,7 @@ impl Track {
     }
 }
 
+/// Contains every command that the engine handles.
 pub enum Command {
     SetFrequency(f32),
     Play,
@@ -96,18 +111,21 @@ pub enum Command {
     SetPan { track: usize, pan: f32 },
 }
 
+/// Struct for handling communication to and from the engine
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
     garbage: rtrb::Consumer<Vec<Track>>,
 }
 
 impl EngineHandle {
+    /// Sends a command to the engine through the queue. Fails if the queue is full.
     pub fn send(&mut self, command: Command) -> Result<(), &'static str> {
         self.commands
             .push(command)
             .map_err(|_| "command queue is full")
     }
 
+    /// Frees the old track lists the engine sent back. Must run on the main thread.
     pub fn collect_garbage(&mut self) {
         while let Ok(old) = self.garbage.pop() {
             drop(old);
@@ -115,6 +133,13 @@ impl EngineHandle {
     }
 }
 
+/// The main engine struct
+///
+/// `click` is for now the metronome, `commands` is the consumer
+/// end of the rtrb queue, `transport` stores the transport of
+/// the DAW. The `tracks` vector holds all the tracks available,
+/// and the `garbage` is an rtrb queue that holds the track vectors,
+/// that need to be freed by the main thread
 pub struct Engine {
     click: Sine,
     commands: rtrb::Consumer<Command>,
