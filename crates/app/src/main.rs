@@ -1,6 +1,7 @@
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use foss_daw_engine::{Command, Engine, Sine, Track};
+use foss_daw_engine::{Clip, Command, Engine, Sine, Source, Track};
+use std::sync::Arc;
 
 fn list_output_devices(host: &cpal::Host) -> Result<(), Box<dyn std::error::Error>> {
     for device in host.output_devices()? {
@@ -50,19 +51,36 @@ fn render_to_wav(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+enum SourceSettings {
+    Sine { frequency: f32 },
+    Clip { samples: Arc<[f32]>, start: u64 },
+}
+
 struct TrackSettings {
-    frequency: f32,
+    source: SourceSettings,
     gain: f32,
     pan: f32,
+}
+
+struct Project {
+    sample_rate: f32,
+    tempo: f64,
+    tracks: Vec<TrackSettings>,
 }
 
 fn build_tracks(tracks: &[TrackSettings], sample_rate: f32) -> Vec<Track> {
     tracks
         .iter()
         .map(|s| {
-            Track::new(Sine::new(s.frequency, sample_rate))
-                .with_gain(s.gain)
-                .with_pan(s.pan)
+            let source = match &s.source {
+                SourceSettings::Sine { frequency } => {
+                    Source::Sine(Sine::new(*frequency, sample_rate))
+                }
+                SourceSettings::Clip { samples, start } => {
+                    Source::Clip(Clip::new(Arc::clone(samples), *start))
+                }
+            };
+            Track::new(source).with_gain(s.gain).with_pan(s.pan)
         })
         .collect()
 }
@@ -79,38 +97,88 @@ fn track_index(text: &str, tracks: &[TrackSettings]) -> Result<usize, String> {
     Ok(number - 1)
 }
 
-fn parse_command(
-    input: &str,
-    tracks: &mut Vec<TrackSettings>,
-    sample_rate: f32,
-) -> Result<Command, String> {
+fn parse_command(input: &str, project: &mut Project) -> Result<Command, String> {
     let words: Vec<&str> = input.split_whitespace().collect();
     match words.as_slice() {
         ["play"] => Ok(Command::Play),
         ["stop"] => Ok(Command::Stop),
         ["bpm", bpm] => Ok(Command::SetTempo(parse(bpm)?)),
         ["add", frequency] => {
-            tracks.push(TrackSettings {
-                frequency: parse(frequency)?,
+            project.tracks.push(TrackSettings {
+                source: SourceSettings::Sine {
+                    frequency: parse(frequency)?,
+                },
                 gain: 0.2,
                 pan: 0.0,
             });
-            Ok(Command::SetTracks(build_tracks(tracks, sample_rate)))
+            Ok(Command::SetTracks(build_tracks(
+                &project.tracks,
+                project.sample_rate,
+            )))
         }
         ["gain", track, gain] => {
-            let track = track_index(track, tracks)?;
+            let track = track_index(track, &project.tracks)?;
             let gain = parse(gain)?;
-            tracks[track].gain = gain;
+            project.tracks[track].gain = gain;
             Ok(Command::SetGain { track, gain })
         }
         ["pan", track, pan] => {
-            let track = track_index(track, tracks)?;
+            let track = track_index(track, &project.tracks)?;
             let pan = parse(pan)?;
-            tracks[track].pan = pan;
+            project.tracks[track].pan = pan;
             Ok(Command::SetPan { track, pan })
+        }
+        ["clip", path, beat] => {
+            let beat: f64 = parse(beat)?;
+            let samples = load_wav(path, project.sample_rate as u32).map_err(|e| e.to_string())?;
+            let start = (beat * 60.0 / project.tempo * project.sample_rate as f64) as u64;
+            project.tracks.push(TrackSettings {
+                source: SourceSettings::Clip { samples, start },
+                gain: 1.0,
+                pan: 0.0,
+            });
+            Ok(Command::SetTracks(build_tracks(
+                &project.tracks,
+                project.sample_rate,
+            )))
         }
         _ => Err(format!("unknown command: {input}")),
     }
+}
+
+fn load_wav(path: &str, sample_rate: u32) -> Result<Arc<[f32]>, Box<dyn std::error::Error>> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+
+    if spec.sample_rate != sample_rate {
+        return Err(format!(
+            "{path} is {} Hz, but the engine runs at {sample_rate} Hz",
+            spec.sample_rate
+        )
+        .into());
+    }
+
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let max = (1_i64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / max))
+                .collect::<Result<_, _>>()?
+        }
+    };
+
+    let stereo: Vec<f32> = match spec.channels {
+        1 => samples.iter().flat_map(|&s| [s, s]).collect(),
+        2 => samples,
+        n => {
+            return Err(
+                format!("{path} has {n} channels; only mono and stereo are supported").into(),
+            );
+        }
+    };
+    Ok(stereo.into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -160,8 +228,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     stream.play()?;
 
-    let sample_rate = config.sample_rate as f32;
-    let mut tracks = Vec::new();
+    let mut project = Project {
+        sample_rate: config.sample_rate as f32,
+        tempo: 120.0,
+        tracks: Vec::new(),
+    };
 
     println!(
         "Commands: play, stop, bpm <n>, add <frequency>, gain <track> <0-1>, pan <track> <-1..1>, q"
@@ -174,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        match parse_command(input, &mut tracks, sample_rate) {
+        match parse_command(input, &mut project) {
             Ok(command) => {
                 if let Err(err) = handle.send(command) {
                     eprintln!("{err}");
@@ -186,4 +257,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_a_mono_wav_as_stereo() {
+        let path = std::env::temp_dir().join("foss-daw-mono-test.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for sample in [0_i16, 16_384, -16_384] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let samples = load_wav(path.to_str().unwrap(), 48_000).unwrap();
+        assert_eq!(&samples[..], &[0.0, 0.0, 0.5, 0.5, -0.5, -0.5]);
+    }
 }

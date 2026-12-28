@@ -1,4 +1,5 @@
 use std::f32::consts::{FRAC_PI_4, TAU};
+use std::sync::Arc;
 
 /// Represents a Sine wave
 ///
@@ -64,15 +65,47 @@ impl Transport {
     }
 }
 
+/// A piece of recorded audio
+pub struct Clip {
+    /// Stereo samples, interleaved: [L, R, L, R, ...]. SHare with teh app, never copied.
+    samples: Arc<[f32]>,
+    /// The frame where the clip starts on the timeline
+    start: u64,
+}
+
+impl Clip {
+    pub fn new(samples: Arc<[f32]>, start: u64) -> Self {
+        Self { samples, start }
+    }
+
+    /// Returns the (left, right) pair at a timeline position, or silence outside the clip.
+    fn frame_at(&self, position: u64) -> (f32, f32) {
+        let Some(offset) = position.checked_sub(self.start) else {
+            return (0.0, 0.0);
+        };
+        let index = offset as usize * 2;
+        match self.samples.get(index..index + 2) {
+            Some(&[left, right]) => (left, right),
+            _ => (0.0, 0.0),
+        }
+    }
+}
+
+/// What a track plays.
+pub enum Source {
+    Sine(Sine),
+    Clip(Clip),
+}
+
 /// A single audio track
 pub struct Track {
-    source: Sine,
+    source: Source,
     gain: f32,
     pan: f32,
 }
 
 impl Track {
-    pub fn new(source: Sine) -> Self {
+    pub fn new(source: Source) -> Self {
         Self {
             source,
             gain: 0.2,
@@ -93,10 +126,16 @@ impl Track {
     }
 
     /// Returns the next (left, right) sample pair, with gain and panning applied.
-    fn next_frame(&mut self) -> (f32, f32) {
-        let sample = self.source.next_sample() * self.gain;
+    fn next_frame(&mut self, position: u64) -> (f32, f32) {
+        let (left, right) = match &mut self.source {
+            Source::Sine(sine) => {
+                let sample = sine.next_sample();
+                (sample, sample)
+            }
+            Source::Clip(clip) => clip.frame_at(position),
+        };
         let angle = (self.pan + 1.0) * FRAC_PI_4;
-        (sample * angle.cos(), sample * angle.sin())
+        (left * angle.cos(), right * angle.sin())
     }
 }
 
@@ -154,7 +193,7 @@ impl Engine {
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(64);
 
         let engine = Self {
-            click: Sine::new(440.0, sample_rate),
+            click: Sine::new(540.0, sample_rate),
             transport: Transport::new(sample_rate as f64),
             tracks: Vec::new(),
             commands: command_rx,
@@ -200,7 +239,7 @@ impl Engine {
             let (mut left, mut right) = (0.0, 0.0);
             if self.transport.playing {
                 for track in &mut self.tracks {
-                    let (l, r) = track.next_frame();
+                    let (l, r) = track.next_frame(self.transport.position);
                     left += l;
                     right += r;
                 }
@@ -311,7 +350,7 @@ mod tests {
     #[test]
     fn swapped_out_tracks_come_back_to_be_freed() {
         let (mut engine, mut handle) = Engine::new(48_000.0);
-        let new_tracks = vec![Track::new(Sine::new(220.0, 48_000.0))];
+        let new_tracks = vec![Track::new(Source::Sine(Sine::new(220.0, 48_000.0)))];
         handle.send(Command::SetTracks(new_tracks)).unwrap();
 
         engine.render(512, 2);
@@ -329,7 +368,7 @@ mod tests {
         let mut buffer = vec![0.0; 512 * 2];
         let tracks = |n: usize| {
             (0..n)
-                .map(|_| Track::new(Sine::new(220.0, 48_000.0)))
+                .map(|_| Track::new(Source::Sine(Sine::new(220.0, 48_000.0))))
                 .collect::<Vec<_>>()
         };
 
@@ -347,5 +386,23 @@ mod tests {
         assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
 
         handle.collect_garbage();
+    }
+
+    #[test]
+    fn clip_plays_at_its_start_position() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let samples: Arc<[f32]> = vec![1.0; 100 * 2].into(); // 100 stereo frames
+        let clip = Track::new(Source::Clip(Clip::new(samples, 5_000)));
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let audio = engine.render(6_000, 2);
+        let left = |frame: usize| audio[frame * 2];
+
+        // The metronome beeps until frame 2,400, so check after that.
+        assert_eq!(left(4_999), 0.0, "sound before the clip starts");
+        assert!(left(5_000) > 0.0, "clip didn't start on time");
+        assert!(left(5_099) > 0.0, "clip ended early");
+        assert_eq!(left(5_100), 0.0, "sound after the clip ends");
     }
 }
