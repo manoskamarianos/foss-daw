@@ -8,4 +8,5 @@ license.workspace = true
 cpal = "0.18.2"
 eframe = "0.38.1"
 foss-daw-engine = { version = "0.1.0", path = "../engine" }
+foss-daw-plugin-host = { version = "0.1.0", path = "../plugin-host" }
 hound = "3.5.1"

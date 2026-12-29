@@ -77,28 +77,6 @@ impl Synth {
         }
     }
 
-    pub fn note_on(&mut self, note: u8, velocity: f32) {
-        // Use a free voice. If all are busy, take the first one ("voice stealing").
-        let index = self
-            .voices
-            .iter()
-            .position(|v| v.note.is_none())
-            .unwrap_or(0);
-        let voice = &mut self.voices[index];
-        voice.note = Some(note);
-        voice.sine.set_frequency(note_to_frequency(note));
-        voice.velocity = velocity;
-        voice.target = 1.0;
-    }
-
-    pub fn note_off(&mut self, note: u8) {
-        for voice in &mut self.voices {
-            if voice.note == Some(note) {
-                voice.target = 0.0;
-            }
-        }
-    }
-
     fn next_sample(&mut self) -> f32 {
         let mut output = 0.0;
         for voice in &mut self.voices {
@@ -121,6 +99,66 @@ impl Synth {
         output
     }
 }
+
+impl Processor for Synth {
+    fn note_on(&mut self, note: u8, velocity: f32) {
+        // Use a free voice. If all are busy, take the first one ("voice stealing").
+        let index = self
+            .voices
+            .iter()
+            .position(|v| v.note.is_none())
+            .unwrap_or(0);
+        let voice = &mut self.voices[index];
+        voice.note = Some(note);
+        voice.sine.set_frequency(note_to_frequency(note));
+        voice.velocity = velocity;
+        voice.target = 1.0;
+    }
+
+    fn note_off(&mut self, note: u8) {
+        for voice in &mut self.voices {
+            if voice.note == Some(note) {
+                voice.target = 0.0;
+            }
+        }
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let sample = self.next_sample();
+            *l = sample;
+            *r = sample;
+        }
+    }
+}
+
+/// The most frames the engine processes in one go. Bigger buffers from the
+/// sound card are split into blocks of this size.
+pub const MAX_BLOCK: usize = 512;
+
+/// Anything that makes or changes sound: the built-in synth, or a plugin
+/// (an instrument or, later, an effect).
+///
+/// All methods run on the audio thread, so they must never allocate, lock or block.
+pub trait Processor: Send {
+    /// Starts a note. Effects don't play notes, so by default this does nothing.
+    fn note_on(&mut self, _note: u8, _velocity: f32) {}
+    /// Releases a note. Does nothing by default.
+    fn note_off(&mut self, _note: u8) {}
+
+    /// Processes the next `left.len()` frames **in place**: `left` and `right` come in holding
+    /// the audio so far, and must hold the result when this returns. An instrument simply
+    /// overwrites them; an effect transforms them.
+    /// Both slices always have the same length, at most [`MAX_BLOCK`].
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]);
+}
+
+/// How many processors (instruments and effects) the engine can hold. The slots are
+/// allocated once, when the engine is created, so filling them never allocates.
+pub const MAX_SLOTS: usize = 64;
+
+/// The engine's processor slots. `None` means the slot is empty.
+type Slots = Vec<Option<Box<dyn Processor>>>;
 
 /// Whether playback is running, where it is, and the tempo.
 pub struct Transport {
@@ -183,7 +221,9 @@ impl Clip {
 pub enum Source {
     Sine(Sine),
     Clip(Clip),
-    Synth(Box<Synth>),
+    /// The processor in this engine slot, usually an instrument. The processor lives in
+    /// the slot, not in the track, so it survives when the track list is rebuilt.
+    Slot(usize),
 }
 
 /// A single audio track
@@ -191,6 +231,9 @@ pub struct Track {
     source: Source,
     gain: f32,
     pan: f32,
+    /// This track's audio for the current block. Allocated once, in `new`.
+    left: Vec<f32>,
+    right: Vec<f32>,
 }
 
 impl Track {
@@ -199,6 +242,8 @@ impl Track {
             source,
             gain: 0.2,
             pan: 0.0,
+            left: vec![0.0; MAX_BLOCK],
+            right: vec![0.0; MAX_BLOCK],
         }
     }
 
@@ -214,25 +259,49 @@ impl Track {
         self
     }
 
-    /// Returns the next (left, right) sample pair, with gain and panning applied.
-    fn next_frame(&mut self, position: Option<u64>) -> (f32, f32) {
-        let (left, right) = match (&mut self.source, position) {
-            (Source::Synth(synth), _) => {
-                let sample = synth.next_sample();
-                (sample, sample)
+    /// Renders the next `frames` frames into this track's buffers, with gain and panning applied.
+    /// `position` is where the block starts on the timeline, or `None` when stopped.
+    fn render(&mut self, frames: usize, position: Option<u64>, slots: &mut Slots) {
+        let left = &mut self.left[..frames];
+        let right = &mut self.right[..frames];
+
+        match (&mut self.source, position) {
+            // Instruments play whether or not the transport is running.
+            (Source::Slot(slot), _) => {
+                // An instrument's input is silence. It overwrites the buffers with its output.
+                left.fill(0.0);
+                right.fill(0.0);
+                if let Some(Some(processor)) = slots.get_mut(*slot) {
+                    processor.process(left, right);
+                }
             }
             (Source::Sine(sine), Some(_)) => {
-                let sample = sine.next_sample();
-                (sample, sample)
+                for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                    let sample = sine.next_sample();
+                    *l = sample;
+                    *r = sample;
+                }
             }
-            (Source::Clip(clip), Some(position)) => clip.frame_at(position),
-            (_, None) => (0.0, 0.0),
-        };
+            (Source::Clip(clip), Some(start)) => {
+                for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                    (*l, *r) = clip.frame_at(start + i as u64);
+                }
+            }
+            // Timeline content is silent when stopped.
+            (_, None) => {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+
         let angle = (self.pan + 1.0) * FRAC_PI_4;
-        (
-            left * self.gain * angle.cos(),
-            right * self.gain * angle.sin(),
-        )
+        let (left_gain, right_gain) = (self.gain * angle.cos(), self.gain * angle.sin());
+        for sample in left.iter_mut() {
+            *sample *= left_gain;
+        }
+        for sample in right.iter_mut() {
+            *sample *= right_gain;
+        }
     }
 }
 
@@ -243,6 +312,11 @@ pub enum Command {
     Stop,
     SetTempo(f64),
     SetTracks(Vec<Track>),
+    /// Puts a processor into a slot. Whatever was there goes back to the main thread to be freed.
+    SetSlot {
+        slot: usize,
+        processor: Box<dyn Processor>,
+    },
     SetGain {
         track: usize,
         gain: f32,
@@ -262,10 +336,16 @@ pub enum Command {
     },
 }
 
+/// Things the engine has finished with and sends back, so the main thread frees them.
+enum Garbage {
+    Tracks(Vec<Track>),
+    Processor(Box<dyn Processor>),
+}
+
 /// Struct for handling communication to and from the engine
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
-    garbage: rtrb::Consumer<Vec<Track>>,
+    garbage: rtrb::Consumer<Garbage>,
     position: Arc<AtomicU64>,
 }
 
@@ -277,10 +357,14 @@ impl EngineHandle {
             .map_err(|_| "command queue is full")
     }
 
-    /// Frees the old track lists the engine sent back. Must run on the main thread.
+    /// Frees the old track lists and processors the engine sent back. Must run on the main thread.
     pub fn collect_garbage(&mut self) {
         while let Ok(old) = self.garbage.pop() {
-            drop(old);
+            match old {
+                Garbage::Tracks(tracks) => drop(tracks),
+                // Dropping a plugin processor here also stops it, on the main thread.
+                Garbage::Processor(processor) => drop(processor),
+            }
         }
     }
 
@@ -302,7 +386,9 @@ pub struct Engine {
     commands: rtrb::Consumer<Command>,
     transport: Transport,
     tracks: Vec<Track>,
-    garbage: rtrb::Producer<Vec<Track>>,
+    /// Instruments and effects, in fixed slots that tracks refer to by number.
+    slots: Slots,
+    garbage: rtrb::Producer<Garbage>,
     position: Arc<AtomicU64>,
 }
 
@@ -316,6 +402,7 @@ impl Engine {
             click: Sine::new(540.0, sample_rate),
             transport: Transport::new(sample_rate as f64),
             tracks: Vec::new(),
+            slots: (0..MAX_SLOTS).map(|_| None).collect(),
             commands: command_rx,
             garbage: garbage_tx,
             position: Arc::clone(&position),
@@ -340,8 +427,17 @@ impl Engine {
                 Command::SetTempo(bpm) => self.transport.tempo = bpm,
                 Command::SetTracks(tracks) => {
                     let old = std::mem::replace(&mut self.tracks, tracks);
-                    if let Err(rtrb::PushError::Full(old)) = self.garbage.push(old) {
-                        std::mem::forget(old);
+                    self.throw_away(Garbage::Tracks(old));
+                }
+                Command::SetSlot { slot, processor } => {
+                    // Whatever was in the slot comes out. A bad slot number gives the new
+                    // processor straight back, so it's still freed on the main thread.
+                    let old = match self.slots.get_mut(slot) {
+                        Some(entry) => entry.replace(processor),
+                        None => Some(processor),
+                    };
+                    if let Some(old) = old {
+                        self.throw_away(Garbage::Processor(old));
                     }
                 }
                 Command::SetGain { track, gain } => {
@@ -359,34 +455,59 @@ impl Engine {
                     note,
                     velocity,
                 } => {
-                    if let Some(Track {
-                        source: Source::Synth(synth),
-                        ..
-                    }) = self.tracks.get_mut(track)
-                    {
-                        synth.note_on(note, velocity);
+                    if let Some(processor) = self.track_processor(track) {
+                        processor.note_on(note, velocity);
                     }
                 }
                 Command::NoteOff { track, note } => {
-                    if let Some(Track {
-                        source: Source::Synth(synth),
-                        ..
-                    }) = self.tracks.get_mut(track)
-                    {
-                        synth.note_off(note);
+                    if let Some(processor) = self.track_processor(track) {
+                        processor.note_off(note);
                     }
                 }
             }
         }
 
-        for frame in buffer.chunks_mut(channels) {
-            let (mut left, mut right) = (0.0, 0.0);
-            let position = self.transport.playing.then_some(self.transport.position);
+        // The sound card's buffer can be any size, so split it into blocks we can handle.
+        for block in buffer.chunks_mut(MAX_BLOCK * channels) {
+            self.process_block(block, channels);
+        }
 
-            for track in &mut self.tracks {
-                let (l, r) = track.next_frame(position);
-                left += l;
-                right += r;
+        self.position
+            .store(self.transport.position, Ordering::Relaxed);
+    }
+
+    /// The processor a track plays, if it plays one.
+    fn track_processor(&mut self, track: usize) -> Option<&mut Box<dyn Processor>> {
+        match self.tracks.get(track)?.source {
+            Source::Slot(slot) => self.slots.get_mut(slot)?.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Sends something back to the main thread to be freed.
+    fn throw_away(&mut self, garbage: Garbage) {
+        if let Err(rtrb::PushError::Full(garbage)) = self.garbage.push(garbage) {
+            // Never free on the audio thread. Leaking is the lesser evil.
+            std::mem::forget(garbage);
+        }
+    }
+
+    /// Renders one block of at most `MAX_BLOCK` frames.
+    fn process_block(&mut self, block: &mut [f32], channels: usize) {
+        let frames = block.len() / channels;
+        let position = self.transport.playing.then_some(self.transport.position);
+
+        // 1. Every track renders the whole block into its own buffers.
+        for track in &mut self.tracks {
+            track.render(frames, position, &mut self.slots);
+        }
+
+        // 2. Mix the tracks frame by frame (the master bus), and add the metronome.
+        for (i, frame) in block.chunks_mut(channels).enumerate() {
+            let (mut left, mut right) = (0.0, 0.0);
+            for track in &self.tracks {
+                left += track.left[i];
+                right += track.right[i];
             }
 
             if self.transport.playing {
@@ -399,9 +520,6 @@ impl Engine {
             }
             write_frame(frame, left, right);
         }
-
-        self.position
-            .store(self.transport.position, Ordering::Relaxed);
     }
 
     pub fn render(&mut self, frames: usize, channels: usize) -> Vec<f32> {
@@ -609,7 +727,7 @@ mod tests {
     #[test]
     fn synth_track_plays_notes_even_when_stopped() {
         let (mut engine, mut handle) = Engine::new(48_000.0);
-        let synth = Track::new(Source::Synth(Box::new(Synth::new(48_000.0))));
+        let synth = synth_track(&mut handle, 0);
         handle.send(Command::SetTracks(vec![synth])).unwrap();
         handle
             .send(Command::NoteOn {
@@ -622,5 +740,93 @@ mod tests {
         let audio = engine.render(1_000, 2); // no Play command
 
         assert!(audio.iter().any(|&s| s != 0.0), "synth was silent");
+    }
+
+    #[test]
+    fn big_buffers_are_split_into_blocks_without_allocating() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let synth = synth_track(&mut handle, 0);
+        handle.send(Command::SetTracks(vec![synth])).unwrap();
+        handle.send(Command::Play).unwrap();
+        handle
+            .send(Command::NoteOn {
+                track: 0,
+                note: 60,
+                velocity: 1.0,
+            })
+            .unwrap();
+
+        // 4.5 blocks' worth of stereo frames, as a sound card might ask for.
+        let frames = MAX_BLOCK * 4 + MAX_BLOCK / 2;
+        let mut buffer = vec![0.0; frames * 2];
+        assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
+
+        assert_eq!(handle.position(), frames as u64);
+        let last_block = &buffer[MAX_BLOCK * 4 * 2..];
+        assert!(
+            last_block.iter().any(|&s| s != 0.0),
+            "last partial block is silent"
+        );
+        handle.collect_garbage();
+    }
+
+    /// Puts a synth into `slot` and returns a track that plays it.
+    fn synth_track(handle: &mut EngineHandle, slot: usize) -> Track {
+        let synth = Box::new(Synth::new(48_000.0));
+        handle
+            .send(Command::SetSlot {
+                slot,
+                processor: synth,
+            })
+            .unwrap();
+        Track::new(Source::Slot(slot))
+    }
+
+    #[test]
+    fn processors_survive_a_track_rebuild() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let track = synth_track(&mut handle, 0);
+        handle.send(Command::SetTracks(vec![track])).unwrap();
+        handle
+            .send(Command::NoteOn {
+                track: 0,
+                note: 60,
+                velocity: 1.0,
+            })
+            .unwrap();
+        engine.render(1_000, 2);
+
+        // Rebuild the track list, pointing at the same slot. No new synth is sent.
+        let rebuilt = vec![Track::new(Source::Slot(0))];
+        handle.send(Command::SetTracks(rebuilt)).unwrap();
+        let audio = engine.render(1_000, 2);
+
+        // The note is still held, so the same synth keeps sounding.
+        assert!(
+            audio.iter().any(|&s| s != 0.0),
+            "the synth was lost in the rebuild"
+        );
+    }
+
+    #[test]
+    fn a_replaced_processor_comes_back_to_be_freed() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        synth_track(&mut handle, 0);
+        synth_track(&mut handle, 0); // replaces the first synth
+        engine.render(512, 2);
+
+        assert!(
+            matches!(handle.garbage.pop(), Ok(Garbage::Processor(_))),
+            "the old synth was not sent back"
+        );
+    }
+
+    #[test]
+    fn a_bad_slot_number_sends_the_processor_straight_back() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        synth_track(&mut handle, MAX_SLOTS + 1);
+        engine.render(512, 2);
+
+        assert!(matches!(handle.garbage.pop(), Ok(Garbage::Processor(_))));
     }
 }
