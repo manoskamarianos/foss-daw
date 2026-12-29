@@ -1,13 +1,14 @@
 //! The real project: everything the app knows about the song.
 //! The engine only ever gets compiled copies of it.
 
-use foss_daw_engine::{Clip, Command, Sine, Source, Track};
+use foss_daw_engine::{Clip, Command, Sine, Source, Synth, Track};
 use std::sync::Arc;
 
 /// What a track plays, as the app remembers it.
 pub enum SourceSettings {
     Sine { frequency: f32 },
     Clip { samples: Arc<[f32]>, start: u64 },
+    Synth,
 }
 
 /// The app's own copy of each track.
@@ -71,6 +72,22 @@ impl Project {
         Ok(Command::SetTracks(self.build_tracks()))
     }
 
+    pub fn add_synth(&mut self) -> Command {
+        self.tracks.push(TrackSettings {
+            source: SourceSettings::Synth,
+            gain: 0.5,
+            pan: 0.0,
+        });
+        Command::SetTracks(self.build_tracks())
+    }
+
+    /// The first synth track, which receives the keyboard's notes.
+    pub fn synth_track(&self) -> Option<usize> {
+        self.tracks
+            .iter()
+            .position(|t| matches!(t.source, SourceSettings::Synth))
+    }
+
     pub fn set_gain(&mut self, track: usize, gain: f32) -> Command {
         self.tracks[track].gain = gain;
         Command::SetGain { track, gain }
@@ -93,6 +110,7 @@ impl Project {
                     SourceSettings::Clip { samples, start } => {
                         Source::Clip(Clip::new(Arc::clone(samples), *start))
                     }
+                    SourceSettings::Synth => Source::Synth(Box::new(Synth::new(self.sample_rate))),
                 };
                 Track::new(source).with_gain(s.gain).with_pan(s.pan)
             })

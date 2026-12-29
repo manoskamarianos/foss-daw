@@ -4,6 +4,23 @@ use crate::project::Project;
 use eframe::egui;
 use foss_daw_engine::{Command, EngineHandle};
 
+/// Computer keys laid out like a piano, starting at middle C (note 60).
+const PIANO_KEYS: [(egui::Key, u8); 13] = [
+    (egui::Key::A, 60),
+    (egui::Key::W, 61),
+    (egui::Key::S, 62),
+    (egui::Key::E, 63),
+    (egui::Key::D, 64),
+    (egui::Key::F, 65),
+    (egui::Key::T, 66),
+    (egui::Key::G, 67),
+    (egui::Key::Y, 68),
+    (egui::Key::H, 69),
+    (egui::Key::U, 70),
+    (egui::Key::J, 71),
+    (egui::Key::K, 72),
+];
+
 struct DawApp {
     project: Project,
     handle: EngineHandle,
@@ -61,6 +78,10 @@ impl DawApp {
             let command = self.project.add_sine(frequency);
             self.send(command);
         }
+        if ui.button("Add synth track").clicked() {
+            let command = self.project.add_synth();
+            self.send(command);
+        }
 
         for index in 0..self.project.tracks().len() {
             let track = &self.project.tracks()[index];
@@ -86,16 +107,55 @@ impl DawApp {
             });
         }
     }
+
+    fn keyboard(&mut self, ui: &mut egui::Ui) {
+        let Some(track) = self.project.synth_track() else {
+            return; // no synth track yet
+        };
+
+        let commands: Vec<Command> = ui.ctx().input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        ..
+                    } => {
+                        let (_, note) = PIANO_KEYS.iter().find(|(k, _)| k == key)?;
+                        Some(if *pressed {
+                            Command::NoteOn {
+                                track,
+                                note: *note,
+                                velocity: 0.8,
+                            }
+                        } else {
+                            Command::NoteOff { track, note: *note }
+                        })
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+
+        for command in commands {
+            self.send(command);
+        }
+    }
 }
 
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("foss-daw");
+            ui.label("Add a synth track, then play notes with A–K (W E T Y U for black keys).");
             self.transport_bar(ui);
             self.playhead(ui);
             ui.separator();
             self.track_list(ui);
+            self.keyboard(ui);
         });
         if self.playing {
             ui.ctx().request_repaint();

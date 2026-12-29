@@ -35,6 +35,93 @@ impl Sine {
     }
 }
 
+/// Converts a MIDI note number to a frequency in Hz. Note 69 is A4 = 440 Hz.
+pub fn note_to_frequency(note: u8) -> f32 {
+    440.0 * 2.0_f32.powf((note as f32 - 69.0) / 12.0)
+}
+
+/// One playing note. A synth has a fixed number of these.
+struct Voice {
+    note: Option<u8>, // None = free
+    sine: Sine,
+    level: f32,  // current volume, 0.0 to 1.0
+    target: f32, // 1.0 while the key is held, 0.0 after release
+    velocity: f32,
+}
+
+impl Voice {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            note: None,
+            sine: Sine::new(440.0, sample_rate),
+            level: 0.0,
+            target: 0.0,
+            velocity: 0.0,
+        }
+    }
+}
+
+const VOICES: usize = 8;
+
+/// A simple built-in instrument: sine waves with a short fade in and out.
+pub struct Synth {
+    voices: [Voice; VOICES],
+    step: f32, // how much `level` changes per sample
+}
+
+impl Synth {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            voices: std::array::from_fn(|_| Voice::new(sample_rate)),
+            step: 1.0 / (0.005 * sample_rate), // a 5 ms fade
+        }
+    }
+
+    pub fn note_on(&mut self, note: u8, velocity: f32) {
+        // Use a free voice. If all are busy, take the first one ("voice stealing").
+        let index = self
+            .voices
+            .iter()
+            .position(|v| v.note.is_none())
+            .unwrap_or(0);
+        let voice = &mut self.voices[index];
+        voice.note = Some(note);
+        voice.sine.set_frequency(note_to_frequency(note));
+        voice.velocity = velocity;
+        voice.target = 1.0;
+    }
+
+    pub fn note_off(&mut self, note: u8) {
+        for voice in &mut self.voices {
+            if voice.note == Some(note) {
+                voice.target = 0.0;
+            }
+        }
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        let mut output = 0.0;
+        for voice in &mut self.voices {
+            if voice.note.is_none() {
+                continue;
+            }
+            // Move the level towards the target, a little each sample.
+            if voice.level < voice.target {
+                voice.level = (voice.level + self.step).min(voice.target);
+            } else if voice.level > voice.target {
+                voice.level = (voice.level - self.step).max(voice.target);
+            }
+            output += voice.sine.next_sample() * voice.level * voice.velocity;
+
+            // Fully faded out after release: the voice is free again.
+            if voice.level == 0.0 && voice.target == 0.0 {
+                voice.note = None;
+            }
+        }
+        output
+    }
+}
+
 /// Whether playback is running, where it is, and the tempo.
 pub struct Transport {
     playing: bool,
@@ -96,6 +183,7 @@ impl Clip {
 pub enum Source {
     Sine(Sine),
     Clip(Clip),
+    Synth(Box<Synth>),
 }
 
 /// A single audio track
@@ -127,13 +215,18 @@ impl Track {
     }
 
     /// Returns the next (left, right) sample pair, with gain and panning applied.
-    fn next_frame(&mut self, position: u64) -> (f32, f32) {
-        let (left, right) = match &mut self.source {
-            Source::Sine(sine) => {
+    fn next_frame(&mut self, position: Option<u64>) -> (f32, f32) {
+        let (left, right) = match (&mut self.source, position) {
+            (Source::Synth(synth), _) => {
+                let sample = synth.next_sample();
+                (sample, sample)
+            }
+            (Source::Sine(sine), Some(_)) => {
                 let sample = sine.next_sample();
                 (sample, sample)
             }
-            Source::Clip(clip) => clip.frame_at(position),
+            (Source::Clip(clip), Some(position)) => clip.frame_at(position),
+            (_, None) => (0.0, 0.0),
         };
         let angle = (self.pan + 1.0) * FRAC_PI_4;
         (
@@ -150,8 +243,23 @@ pub enum Command {
     Stop,
     SetTempo(f64),
     SetTracks(Vec<Track>),
-    SetGain { track: usize, gain: f32 },
-    SetPan { track: usize, pan: f32 },
+    SetGain {
+        track: usize,
+        gain: f32,
+    },
+    SetPan {
+        track: usize,
+        pan: f32,
+    },
+    NoteOn {
+        track: usize,
+        note: u8,
+        velocity: f32,
+    },
+    NoteOff {
+        track: usize,
+        note: u8,
+    },
 }
 
 /// Struct for handling communication to and from the engine
@@ -246,17 +354,42 @@ impl Engine {
                         t.pan = pan;
                     }
                 }
+                Command::NoteOn {
+                    track,
+                    note,
+                    velocity,
+                } => {
+                    if let Some(Track {
+                        source: Source::Synth(synth),
+                        ..
+                    }) = self.tracks.get_mut(track)
+                    {
+                        synth.note_on(note, velocity);
+                    }
+                }
+                Command::NoteOff { track, note } => {
+                    if let Some(Track {
+                        source: Source::Synth(synth),
+                        ..
+                    }) = self.tracks.get_mut(track)
+                    {
+                        synth.note_off(note);
+                    }
+                }
             }
         }
 
         for frame in buffer.chunks_mut(channels) {
             let (mut left, mut right) = (0.0, 0.0);
+            let position = self.transport.playing.then_some(self.transport.position);
+
+            for track in &mut self.tracks {
+                let (l, r) = track.next_frame(position);
+                left += l;
+                right += r;
+            }
+
             if self.transport.playing {
-                for track in &mut self.tracks {
-                    let (l, r) = track.next_frame(self.transport.position);
-                    left += l;
-                    right += r;
-                }
                 if self.transport.is_on_beat() {
                     let click = self.click.next_sample() * 0.2;
                     left += click;
@@ -447,5 +580,47 @@ mod tests {
         engine.render(1_000, 2);
 
         assert_eq!(handle.position(), 1_000);
+    }
+
+    #[test]
+    fn note_numbers_map_to_frequencies() {
+        assert_eq!(note_to_frequency(69), 440.0);
+        assert!((note_to_frequency(81) - 880.0).abs() < 1e-3); // one octave up
+    }
+
+    #[test]
+    fn synth_goes_silent_after_note_off() {
+        let mut synth = Synth::new(48_000.0);
+        synth.note_on(60, 1.0);
+        let sound: Vec<f32> = (0..1_000).map(|_| synth.next_sample()).collect();
+        assert!(sound.iter().any(|&s| s != 0.0), "note didn't play");
+
+        synth.note_off(60);
+        for _ in 0..1_000 {
+            synth.next_sample(); // longer than the 5 ms fade (240 samples)
+        }
+        assert_eq!(synth.next_sample(), 0.0);
+        assert!(
+            synth.voices.iter().all(|v| v.note.is_none()),
+            "voice not freed"
+        );
+    }
+
+    #[test]
+    fn synth_track_plays_notes_even_when_stopped() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let synth = Track::new(Source::Synth(Box::new(Synth::new(48_000.0))));
+        handle.send(Command::SetTracks(vec![synth])).unwrap();
+        handle
+            .send(Command::NoteOn {
+                track: 0,
+                note: 60,
+                velocity: 1.0,
+            })
+            .unwrap();
+
+        let audio = engine.render(1_000, 2); // no Play command
+
+        assert!(audio.iter().any(|&s| s != 0.0), "synth was silent");
     }
 }
