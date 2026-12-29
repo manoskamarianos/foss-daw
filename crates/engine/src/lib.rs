@@ -1,5 +1,6 @@
 use std::f32::consts::{FRAC_PI_4, TAU};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Represents a Sine wave
 ///
@@ -135,7 +136,10 @@ impl Track {
             Source::Clip(clip) => clip.frame_at(position),
         };
         let angle = (self.pan + 1.0) * FRAC_PI_4;
-        (left * angle.cos(), right * angle.sin())
+        (
+            left * self.gain * angle.cos(),
+            right * self.gain * angle.sin(),
+        )
     }
 }
 
@@ -154,6 +158,7 @@ pub enum Command {
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
     garbage: rtrb::Consumer<Vec<Track>>,
+    position: Arc<AtomicU64>,
 }
 
 impl EngineHandle {
@@ -170,6 +175,11 @@ impl EngineHandle {
             drop(old);
         }
     }
+
+    /// The lates playhead position the engine reported, in frames.
+    pub fn position(&self) -> u64 {
+        self.position.load(Ordering::Relaxed)
+    }
 }
 
 /// The main engine struct
@@ -185,12 +195,14 @@ pub struct Engine {
     transport: Transport,
     tracks: Vec<Track>,
     garbage: rtrb::Producer<Vec<Track>>,
+    position: Arc<AtomicU64>,
 }
 
 impl Engine {
     pub fn new(sample_rate: f32) -> (Self, EngineHandle) {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(64);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(64);
+        let position = Arc::new(AtomicU64::new(0));
 
         let engine = Self {
             click: Sine::new(540.0, sample_rate),
@@ -198,10 +210,12 @@ impl Engine {
             tracks: Vec::new(),
             commands: command_rx,
             garbage: garbage_tx,
+            position: Arc::clone(&position),
         };
         let handle = EngineHandle {
             commands: command_tx,
             garbage: garbage_rx,
+            position: Arc::clone(&position),
         };
         (engine, handle)
     }
@@ -252,6 +266,9 @@ impl Engine {
             }
             write_frame(frame, left, right);
         }
+
+        self.position
+            .store(self.transport.position, Ordering::Relaxed);
     }
 
     pub fn render(&mut self, frames: usize, channels: usize) -> Vec<f32> {
@@ -404,5 +421,31 @@ mod tests {
         assert!(left(5_000) > 0.0, "clip didn't start on time");
         assert!(left(5_099) > 0.0, "clip ended early");
         assert_eq!(left(5_100), 0.0, "sound after the clip ends");
+    }
+
+    #[test]
+    fn gain_scales_the_output() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let samples: Arc<[f32]> = vec![1.0; 10_000 * 2].into();
+        let clip = Track::new(Source::Clip(Clip::new(samples, 0))).with_gain(0.5);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let audio = engine.render(5_000, 2);
+
+        // Check after the metronome beep (frames 0–2,400).
+        // A center pan gives each side cos(45°) ≈ 0.707, times the 0.5 gain.
+        let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((audio[4_000 * 2] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn position_is_reported_to_the_handle() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle.send(Command::Play).unwrap();
+
+        engine.render(1_000, 2);
+
+        assert_eq!(handle.position(), 1_000);
     }
 }
