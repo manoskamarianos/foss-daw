@@ -61,6 +61,9 @@ pub struct Colors {
     /// The line showing where playback is.
     #[serde(with = "hex")]
     pub playhead: Color32,
+    /// The blocks on a track's timeline.
+    #[serde(with = "hex")]
+    pub region: Color32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +113,7 @@ impl Default for Colors {
             grid: Color32::from_rgb(36, 38, 42),
             grid_bar: Color32::from_rgb(54, 57, 64),
             playhead: Color32::from_rgb(240, 240, 240),
+            region: Color32::from_rgb(70, 110, 165),
         }
     }
 }

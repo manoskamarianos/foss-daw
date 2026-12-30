@@ -211,6 +211,7 @@ impl Project {
                 source,
                 gain: track.gain,
                 pan: track.pan,
+                regions: Vec::new(),
             });
         }
         commands.push(Command::SetTracks(self.build_tracks()));

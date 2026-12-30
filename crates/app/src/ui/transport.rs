@@ -31,6 +31,8 @@ impl DawApp {
                 self.send(command);
             }
             self.position(ui);
+            w::toggle(ui, &mut self.follow, "Follow")
+                .on_hover_text("Keep the playhead in view while playing");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last one added is the leftmost.

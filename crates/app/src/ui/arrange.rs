@@ -1,48 +1,73 @@
 //! The arrange view: one row per track, with its header (name, knobs, buttons) on the
 //! left and its timeline lane on the right, under a ruler of bar numbers.
 //!
-//! The lanes are empty for now: regions, zoom and scrolling along time come next.
+//! Ctrl + wheel zooms around the mouse; Shift + wheel (or swiping sideways) scrolls along
+//! time. Regions are drawn and edited in `regions.rs`.
 
 use super::{BEATS_PER_BAR, DawApp};
 use eframe::egui::{self, Align, Align2, FontId, Layout, Rect, Sense, Stroke, Ui, UiBuilder};
 use foss_daw_ui_kit::{Theme, widgets as w};
 
-/// How wide one beat is on screen. Fixed until zooming comes.
-const PIXELS_PER_BEAT: f32 = 24.0;
+/// The closest grid lines may get, in pixels, before the grid gets coarser.
+pub(super) const MIN_LINE_GAP: f32 = 8.0;
+/// The same for bar numbers in the ruler, which need room for their text.
+const MIN_LABEL_GAP: f32 = 40.0;
 
 impl DawApp {
     pub(super) fn arrange(&mut self, ui: &mut Ui) {
         let theme = Theme::get(ui.ctx());
         let (colors, sizes) = (&theme.colors, &theme.sizes);
         let area = ui.available_rect_before_wrap();
-        let timeline_left = area.left() + sizes.track_header_width;
+        let left = area.left() + sizes.track_header_width;
         let ruler_bottom = area.top() + sizes.ruler_height;
-        let painter = ui.painter().clone();
+        let timeline = Rect::from_x_y_ranges(left..=area.right(), area.y_range());
+        let width = timeline.width();
 
-        // The header column's background, then the beat and bar lines across the timeline.
-        let headers = Rect::from_x_y_ranges(area.left()..=timeline_left, area.y_range());
+        // Input first, so this frame already shows the new view, and before the track
+        // list's scroll area below takes the wheel.
+        self.free_placement = ui.input(|i| i.modifiers.alt);
+        if self.timeline.handle_input(ui, timeline) {
+            self.follow = false; // scrolling by hand stops following, like in Logic
+        }
+        if self.follow && self.playing {
+            self.timeline.follow(self.position_beats(), width);
+        }
+        let view = &self.timeline;
+
+        let painter = ui.painter().clone();
+        let headers = Rect::from_x_y_ranges(area.left()..=left, area.y_range());
         painter.rect_filled(headers, 0.0, colors.panel);
-        let beats = ((area.right() - timeline_left) / PIXELS_PER_BEAT) as usize + 1;
-        for beat in 0..=beats {
-            let x = timeline_left + beat as f32 * PIXELS_PER_BEAT;
-            let is_bar = beat as f64 % BEATS_PER_BAR == 0.0;
-            let color = if is_bar { colors.grid_bar } else { colors.grid };
-            painter.vline(x, ruler_bottom..=area.bottom(), Stroke::new(1.0, color));
-            if is_bar {
-                let bar = beat as f64 / BEATS_PER_BAR + 1.0;
-                painter.text(
-                    egui::pos2(x + 4.0, (area.top() + ruler_bottom) / 2.0),
-                    Align2::LEFT_CENTER,
-                    format!("{bar}"),
-                    FontId::proportional(sizes.text_size * 0.9),
-                    colors.text_dim,
-                );
-                painter.vline(
-                    x,
-                    area.top()..=ruler_bottom,
-                    Stroke::new(1.0, colors.grid_bar),
-                );
-            }
+
+        // Grid lines, as fine as the zoom allows; bar lines stand out.
+        let on_timeline = painter.with_clip_rect(timeline);
+        let step = view.grid_step(MIN_LINE_GAP, BEATS_PER_BAR);
+        for (beat, x) in view.lines(step, left, width) {
+            let color = if beat % BEATS_PER_BAR == 0.0 {
+                colors.grid_bar
+            } else {
+                colors.grid
+            };
+            on_timeline.vline(x, ruler_bottom..=area.bottom(), Stroke::new(1.0, color));
+        }
+
+        // Bar numbers in the ruler, spaced so they don't crowd.
+        let label_step = view
+            .grid_step(MIN_LABEL_GAP, BEATS_PER_BAR)
+            .max(BEATS_PER_BAR);
+        for (beat, x) in view.lines(label_step, left, width) {
+            let bar = beat / BEATS_PER_BAR + 1.0;
+            on_timeline.vline(
+                x,
+                area.top()..=ruler_bottom,
+                Stroke::new(1.0, colors.grid_bar),
+            );
+            on_timeline.text(
+                egui::pos2(x + 4.0, (area.top() + ruler_bottom) / 2.0),
+                Align2::LEFT_CENTER,
+                format!("{bar}"),
+                FontId::proportional(sizes.text_size * 0.9),
+                colors.text_dim,
+            );
         }
         painter.hline(
             area.x_range(),
@@ -52,13 +77,14 @@ impl DawApp {
         ui.allocate_space(egui::vec2(area.width(), sizes.ruler_height));
 
         // The tracks scroll up and down under the ruler.
-        egui::ScrollArea::vertical()
+        let rows = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut remove = None;
+                let mut rows = Vec::new();
                 for index in 0..self.project.tracks().len() {
-                    if self.track_row(ui, index) {
+                    if self.track_row(ui, index, &mut rows) {
                         remove = Some(index);
                     }
                 }
@@ -68,11 +94,15 @@ impl DawApp {
                         self.send(command);
                     }
                 }
-            });
+                rows
+            })
+            .inner;
+        self.update_region_drag(ui, left, &rows);
+        self.region_keys(ui);
 
         if self.project.tracks().is_empty() {
             painter.text(
-                egui::pos2((timeline_left + area.right()) / 2.0, area.center().y),
+                egui::pos2((left + area.right()) / 2.0, area.center().y),
                 Align2::CENTER_CENTER,
                 "No tracks yet. Add one from the browser.",
                 FontId::proportional(sizes.text_size),
@@ -81,14 +111,12 @@ impl DawApp {
         }
 
         // The playhead goes last, so it's drawn over everything.
-        let x = timeline_left + self.position_beats() as f32 * PIXELS_PER_BEAT;
-        if x <= area.right() {
-            painter.vline(x, area.y_range(), Stroke::new(1.5, colors.playhead));
-        }
+        let x = self.timeline.x_of(self.position_beats(), left);
+        on_timeline.vline(x, area.y_range(), Stroke::new(1.5, colors.playhead));
     }
 
-    /// One track's row. Returns true if its remove button was clicked.
-    fn track_row(&mut self, ui: &mut Ui, index: usize) -> bool {
+    /// One track's row. Adds its lane to `rows`; returns true if its remove button was clicked.
+    fn track_row(&mut self, ui: &mut Ui, index: usize, rows: &mut Vec<(usize, Rect)>) -> bool {
         let theme = Theme::get(ui.ctx());
         let (colors, sizes) = (&theme.colors, &theme.sizes);
         let (row, _) = ui.allocate_exact_size(
@@ -109,6 +137,10 @@ impl DawApp {
             row.y_range(),
             Stroke::new(1.0, colors.border),
         );
+
+        let lane = Rect::from_x_y_ranges(header.right()..=row.right(), row.y_range());
+        rows.push((index, lane));
+        self.lane(ui, index, lane);
 
         let track = &self.project.tracks()[index];
         let (mut gain, mut pan) = (track.gain, track.pan);

@@ -8,12 +8,13 @@
 
 mod arrange;
 mod browser;
+mod regions;
 mod transport;
 
 use crate::project::Project;
 use eframe::egui;
 use foss_daw_engine::{Command, EngineHandle};
-use foss_daw_ui_kit::{Theme, widgets as w};
+use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
 
 /// Computer keys laid out like a piano, starting at middle C (note 60).
 const PIANO_KEYS: [(egui::Key, u8); 13] = [
@@ -40,6 +41,18 @@ struct DawApp {
     handle: EngineHandle,
     playing: bool,
     show_browser: bool,
+    /// Which stretch of time the arrange view shows.
+    timeline: TimelineView,
+    /// Keep the playhead in view while playing, turning the page when it runs off.
+    follow: bool,
+    /// The selected region, if any.
+    selected: Option<crate::project::RegionId>,
+    /// The region being dragged with the mouse, if any.
+    drag: Option<regions::RegionDrag>,
+    /// Where "Split here" cuts: the spot that was right-clicked.
+    split_at: crate::project::Ticks,
+    /// Alt is held: regions go exactly where the mouse is, not onto the grid.
+    free_placement: bool,
     /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
     plugin_path: String,
     /// The project file Save and Load use.
@@ -197,6 +210,12 @@ pub fn run(
         handle,
         playing: false,
         show_browser: true,
+        timeline: TimelineView::default(),
+        follow: true,
+        selected: None,
+        drag: None,
+        split_at: 0,
+        free_placement: false,
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
         project_path: "project.fdaw".to_string(),
         error: None,

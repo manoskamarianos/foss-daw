@@ -8,6 +8,8 @@
 
 pub mod anim;
 mod theme;
+mod timeline;
 pub mod widgets;
 
 pub use theme::{Colors, Sizes, Theme};
+pub use timeline::{MAX_PIXELS_PER_BEAT, MIN_PIXELS_PER_BEAT, TimelineView};
