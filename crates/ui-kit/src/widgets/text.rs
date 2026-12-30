@@ -44,3 +44,15 @@ pub fn value_label(ui: &mut Ui, text: &str) -> Response {
             .size(theme.sizes.text_size),
     )
 }
+
+/// A name in a fixed `width`, cut short with "…" when it doesn't fit (hover shows it all).
+pub fn name_label(ui: &mut Ui, text: &str, width: f32) -> Response {
+    let theme = Theme::get(ui.ctx());
+    let rich = RichText::new(text)
+        .color(theme.colors.text)
+        .size(theme.sizes.text_size);
+    ui.add_sized(
+        [width, theme.sizes.control_height],
+        egui::Label::new(rich).truncate(),
+    )
+}

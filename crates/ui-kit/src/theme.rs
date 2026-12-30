@@ -7,17 +7,24 @@ use egui::{Color32, Context, Id, Visuals};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Missing fields take their default value, so old theme files keep working when new
+/// fields are added. Unknown fields are an error, so typos are caught.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Theme {
     pub colors: Colors,
     pub sizes: Sizes,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Colors {
     /// Behind everything.
     #[serde(with = "hex")]
     pub background: Color32,
+    /// Behind fixed panels, like the transport bar and the browser.
+    #[serde(with = "hex")]
+    pub panel: Color32,
     /// Panels and controls.
     #[serde(with = "hex")]
     pub surface: Color32,
@@ -45,9 +52,19 @@ pub struct Colors {
     pub meter_mid: Color32,
     #[serde(with = "hex")]
     pub meter_high: Color32,
+    /// Beat lines in timelines.
+    #[serde(with = "hex")]
+    pub grid: Color32,
+    /// Bar lines in timelines: stronger than beat lines.
+    #[serde(with = "hex")]
+    pub grid_bar: Color32,
+    /// The line showing where playback is.
+    #[serde(with = "hex")]
+    pub playhead: Color32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Sizes {
     /// Space between controls.
     pub spacing: f32,
@@ -63,38 +80,57 @@ pub struct Sizes {
     pub heading_size: f32,
     /// How long hover and press fades take, in seconds.
     pub fade_time: f32,
+    /// Height of one track row in the arrange view.
+    pub track_height: f32,
+    /// Width of the track headers (name, knobs, buttons) left of the timeline.
+    pub track_header_width: f32,
+    /// Height of the bar ruler above timelines.
+    pub ruler_height: f32,
+    /// Starting width of the browser panel.
+    pub browser_width: f32,
 }
 
-impl Default for Theme {
-    /// The built-in dark theme.
+/// The built-in dark theme's colors.
+impl Default for Colors {
     fn default() -> Self {
         Self {
-            colors: Colors {
-                background: Color32::from_rgb(24, 25, 28),
-                surface: Color32::from_rgb(38, 40, 45),
-                surface_hover: Color32::from_rgb(52, 55, 62),
-                border: Color32::from_rgb(62, 65, 72),
-                text: Color32::from_rgb(222, 224, 228),
-                text_dim: Color32::from_rgb(140, 144, 152),
-                accent: Color32::from_rgb(255, 150, 60),
-                error: Color32::from_rgb(235, 85, 85),
-                warning: Color32::from_rgb(235, 195, 80),
-                meter_low: Color32::from_rgb(90, 200, 110),
-                meter_mid: Color32::from_rgb(230, 200, 70),
-                meter_high: Color32::from_rgb(235, 80, 70),
-            },
-            sizes: Sizes {
-                spacing: 6.0,
-                rounding: 4.0,
-                control_height: 24.0,
-                knob_diameter: 36.0,
-                fader_width: 22.0,
-                fader_height: 120.0,
-                meter_width: 8.0,
-                text_size: 13.0,
-                heading_size: 18.0,
-                fade_time: 0.12,
-            },
+            background: Color32::from_rgb(24, 25, 28),
+            panel: Color32::from_rgb(31, 32, 36),
+            surface: Color32::from_rgb(38, 40, 45),
+            surface_hover: Color32::from_rgb(52, 55, 62),
+            border: Color32::from_rgb(62, 65, 72),
+            text: Color32::from_rgb(222, 224, 228),
+            text_dim: Color32::from_rgb(140, 144, 152),
+            accent: Color32::from_rgb(255, 150, 60),
+            error: Color32::from_rgb(235, 85, 85),
+            warning: Color32::from_rgb(235, 195, 80),
+            meter_low: Color32::from_rgb(90, 200, 110),
+            meter_mid: Color32::from_rgb(230, 200, 70),
+            meter_high: Color32::from_rgb(235, 80, 70),
+            grid: Color32::from_rgb(36, 38, 42),
+            grid_bar: Color32::from_rgb(54, 57, 64),
+            playhead: Color32::from_rgb(240, 240, 240),
+        }
+    }
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self {
+            spacing: 6.0,
+            rounding: 4.0,
+            control_height: 24.0,
+            knob_diameter: 36.0,
+            fader_width: 22.0,
+            fader_height: 120.0,
+            meter_width: 8.0,
+            text_size: 13.0,
+            heading_size: 18.0,
+            fade_time: 0.12,
+            track_height: 48.0,
+            track_header_width: 300.0,
+            ruler_height: 24.0,
+            browser_width: 240.0,
         }
     }
 }
@@ -136,7 +172,14 @@ impl Theme {
         ctx.data_mut(|data| data.insert_temp(theme_id(), Arc::new(self)));
     }
 
-    /// Reads a theme from JSON. Missing or unknown fields are an error, so typos are caught.
+    /// The frame for fixed panels (transport bar, browser): panel color, inner spacing.
+    pub fn panel_frame(&self) -> egui::Frame {
+        egui::Frame::new()
+            .fill(self.colors.panel)
+            .inner_margin(self.sizes.spacing * 1.5)
+    }
+
+    /// Reads a theme from JSON. Missing fields get their default; unknown fields (typos) are an error.
     pub fn from_json(json: &str) -> Result<Theme, String> {
         serde_json::from_str(json).map_err(|e| format!("not a valid theme: {e}"))
     }
@@ -155,6 +198,19 @@ mod tests {
         let json = Theme::default().to_json();
         let back = Theme::from_json(&json).unwrap();
         assert_eq!(back.to_json(), json);
+    }
+
+    #[test]
+    fn old_theme_files_without_new_fields_still_load() {
+        let theme = Theme::from_json(r##"{ "colors": { "accent": "#3cb4ff" } }"##).unwrap();
+        assert_eq!(theme.colors.accent, Color32::from_rgb(0x3c, 0xb4, 0xff));
+        assert_eq!(theme.colors.text, Theme::default().colors.text);
+    }
+
+    #[test]
+    fn misspelled_fields_are_refused() {
+        let error = Theme::from_json(r##"{ "colors": { "acent": "#3cb4ff" } }"##).unwrap_err();
+        assert!(error.contains("acent"), "{error}");
     }
 
     #[test]
