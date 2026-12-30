@@ -27,8 +27,12 @@ struct DawApp {
     playing: bool,
     /// The `.clap` file the "Add plugin track" button loads.
     plugin_path: String,
+    /// The project file Save and Load use.
+    project_path: String,
     /// The last error to show the user, if any.
     error: Option<String>,
+    /// Warnings from the last save or load, e.g. a plugin that lost its settings.
+    warnings: Vec<String>,
 }
 
 impl DawApp {
@@ -48,6 +52,35 @@ impl DawApp {
                 }
             }
             Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// The project file name, with Save and Load.
+    fn file_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Project:");
+            ui.add(egui::TextEdit::singleline(&mut self.project_path).desired_width(300.0));
+            if ui.button("Save").clicked() {
+                match self.project.save(&self.project_path) {
+                    Ok(warnings) => {
+                        self.error = None;
+                        self.warnings = warnings;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            if ui.button("Load").clicked() {
+                match self.project.load(&self.project_path) {
+                    Ok(loaded) => {
+                        self.warnings = loaded.warnings;
+                        self.apply(Ok(loaded.commands));
+                    }
+                    Err(e) => self.apply(Err(e)),
+                }
+            }
+        });
+        for warning in &self.warnings {
+            ui.colored_label(egui::Color32::YELLOW, warning);
         }
     }
 
@@ -207,6 +240,7 @@ impl eframe::App for DawApp {
             ui.label(
                 "Add a synth or plugin track, then play notes with A–K (W E T Y U for black keys).",
             );
+            self.file_bar(ui);
             self.transport_bar(ui);
             self.playhead(ui);
             ui.separator();
@@ -239,7 +273,9 @@ pub fn run(project: Project, handle: EngineHandle) -> Result<(), Box<dyn std::er
         handle,
         playing: false,
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
+        project_path: "project.fdaw".to_string(),
         error: None,
+        warnings: Vec::new(),
     };
     eframe::run_native(
         "foss-daw",

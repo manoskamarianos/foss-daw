@@ -124,6 +124,36 @@ fn plugin_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let peak = audio.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
     println!("Wrote plugin-test.wav (peak level {peak:.3})");
 
+    // Save the project and load it back over itself, like the UI's Save and Load buttons.
+    let project_file = std::env::temp_dir().join("foss-daw-plugin-test.fdaw");
+    let project_file = project_file.to_string_lossy();
+    let state_before = project
+        .plugin_state(0)?
+        .ok_or("the plugin has no settings to save")?;
+    let warnings = project.save(&project_file)?;
+    let loaded = project.load(&project_file)?;
+    for command in loaded.commands {
+        handle.send(command)?;
+    }
+    engine.render(512, 2);
+    handle.collect_garbage(|slot| project.slot_freed(slot));
+    if let Some(warning) = warnings.iter().chain(&loaded.warnings).next() {
+        return Err(warning.clone().into());
+    }
+    // The reloaded plugin is a fresh copy. Its settings must match the old one's exactly.
+    let state_after = project
+        .plugin_state(0)?
+        .ok_or("the reloaded plugin has no settings")?;
+    if state_after != state_before {
+        return Err("the plugin's settings changed in the save/load round trip".into());
+    }
+    println!(
+        "Saved and loaded the project: {} track(s), {}, settings identical ({} bytes)",
+        project.tracks().len(),
+        project.tracks()[0].name,
+        state_before.len()
+    );
+
     // Remove the track, the same way the UI's "Remove" button does, and check the
     // plugin is shut down: processor handed back first, then its main-thread half dropped.
     for command in project.remove_track(0) {
