@@ -5,6 +5,7 @@ mod main_thread;
 
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{GuiSize, HostGui, HostGuiImpl, PluginGui};
+use clack_extensions::state::{HostState, PluginState};
 use clack_extensions::timer::{HostTimer, PluginTimer};
 use clack_host::events::Match;
 use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent};
@@ -110,7 +111,10 @@ impl HostHandlers for Host {
 
     /// Tells plugins which extensions the host offers.
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
-        builder.register::<HostGui>().register::<HostTimer>();
+        builder
+            .register::<HostGui>()
+            .register::<HostState>()
+            .register::<HostTimer>();
         #[cfg(unix)]
         builder.register::<clack_extensions::posix_fd::HostPosixFd>();
     }
@@ -145,6 +149,7 @@ pub struct PluginHandle {
     /// The plugin's extensions we use, if it has them.
     gui: Option<PluginGui>,
     timer: Option<PluginTimer>,
+    state: Option<PluginState>,
     #[cfg(unix)]
     posix_fd: Option<clack_extensions::posix_fd::PluginPosixFd>,
     /// The editor window, while it's open.
@@ -152,6 +157,38 @@ pub struct PluginHandle {
 }
 
 impl PluginHandle {
+    /// The plugin's current settings (its "state"), as bytes only the plugin understands.
+    /// `None` if the plugin has nothing to save.
+    pub fn save_state(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some(state) = self.state else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        state
+            .save(&self.instance.plugin_handle(), &mut bytes)
+            .map_err(|e| format!("the plugin couldn't save its settings: {e}"))?;
+        self.instance
+            .access_handler(|host| host.state_changed.set(false));
+        Ok(Some(bytes))
+    }
+
+    /// Restores settings that [`PluginHandle::save_state`] returned earlier.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let state = self.state.ok_or("this plugin can't load settings")?;
+        state
+            .load(&self.instance.plugin_handle(), &mut &bytes[..])
+            .map_err(|e| format!("the plugin couldn't load its settings: {e}"))?;
+        self.instance
+            .access_handler(|host| host.state_changed.set(false));
+        Ok(())
+    }
+
+    /// Whether the plugin's settings changed since they were last saved or loaded.
+    pub fn state_changed(&self) -> bool {
+        self.instance
+            .access_handler(|host| host.state_changed.get())
+    }
+
     /// Whether the plugin has an editor at all.
     pub fn has_editor(&self) -> bool {
         self.gui.is_some()
@@ -319,12 +356,14 @@ pub fn load_plugin(
     let handle = instance.plugin_handle();
     let gui = handle.get_extension::<PluginGui>();
     let timer = handle.get_extension::<PluginTimer>();
+    let state = handle.get_extension::<PluginState>();
     #[cfg(unix)]
     let posix_fd = handle.get_extension();
     let handle = PluginHandle {
         instance,
         gui,
         timer,
+        state,
         #[cfg(unix)]
         posix_fd,
         editor: None,

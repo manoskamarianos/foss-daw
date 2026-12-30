@@ -5,6 +5,7 @@
 //!
 //! The plugin only registers things here. `PluginHandle::poll` does the actual work.
 
+use clack_extensions::state::HostStateImpl;
 use clack_extensions::timer::{HostTimerImpl, TimerId};
 use clack_host::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -26,6 +27,8 @@ struct Timer {
 pub(crate) struct HostMainThread {
     timers: RefCell<Vec<Timer>>,
     next_timer_id: Cell<u32>,
+    /// The plugin's settings changed since we last asked (CLAP's `mark_dirty`).
+    pub(crate) state_changed: Cell<bool>,
     #[cfg(unix)]
     fds: RefCell<
         Vec<(
@@ -50,6 +53,12 @@ impl HostMainThread {
                 timer.id
             })
             .collect()
+    }
+}
+
+impl HostStateImpl for HostMainThread {
+    fn mark_dirty(&self) {
+        self.state_changed.set(true);
     }
 }
 
