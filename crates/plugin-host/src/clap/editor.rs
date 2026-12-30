@@ -1,21 +1,28 @@
-//! Plugin editor windows.
+//! CLAP plugin editors.
 //!
 //! The CLAP side (create, size, attach, show, destroy) is the same on every OS. Only the
-//! empty window the plugin draws into is OS-specific, and lives in its own module.
+//! empty window the plugin draws into is OS-specific, and lives in [`crate::window`].
 
-use crate::Host;
-use clack_extensions::gui::{GuiConfiguration, GuiSize, PluginGui};
+use super::Host;
+use crate::window::{NativeHandle, NativeWindow};
+use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, PluginGui, Window};
 use clack_host::prelude::*;
 
-#[cfg(target_os = "linux")]
-mod x11;
-#[cfg(target_os = "linux")]
-use x11 as native;
+/// The windowing system our editor windows use on this OS, in CLAP's terms.
+fn api() -> Option<GuiApiType<'static>> {
+    #[cfg(target_os = "linux")]
+    return Some(GuiApiType::X11);
+    #[cfg(not(target_os = "linux"))]
+    return None;
+}
 
-#[cfg(not(target_os = "linux"))]
-mod unsupported;
-#[cfg(not(target_os = "linux"))]
-use unsupported as native;
+/// Our window, in the form CLAP's `set_parent` wants.
+fn clap_window(handle: NativeHandle) -> Window<'static, 'static> {
+    match handle {
+        #[cfg(target_os = "linux")]
+        NativeHandle::X11(id) => Window::from_x11_handle(id.into()),
+    }
+}
 
 /// Used when the plugin doesn't say how big its editor is.
 const DEFAULT_SIZE: GuiSize = GuiSize {
@@ -26,7 +33,7 @@ const DEFAULT_SIZE: GuiSize = GuiSize {
 /// An open plugin editor: the plugin's GUI, inside our window.
 pub(crate) struct Editor {
     gui: PluginGui,
-    window: native::NativeWindow,
+    window: NativeWindow,
 }
 
 impl Editor {
@@ -41,7 +48,7 @@ impl Editor {
         // We give the plugin a window to draw into ("embedded"), rather than letting it
         // open its own ("floating"). Embedding is what most plugins support.
         let configuration = GuiConfiguration {
-            api_type: native::API,
+            api_type: api().ok_or("plugin editors aren't supported on this OS yet")?,
             is_floating: false,
         };
         if !gui.is_api_supported(&plugin, configuration) {
@@ -52,7 +59,7 @@ impl Editor {
 
         // From here on, any failure must destroy the plugin's editor again.
         let size = gui.get_size(&plugin).unwrap_or(DEFAULT_SIZE);
-        let window = match native::NativeWindow::new(title, size.width, size.height) {
+        let window = match NativeWindow::new(title, size.width, size.height) {
             Ok(window) => window,
             Err(e) => {
                 gui.destroy(&plugin);
@@ -61,7 +68,7 @@ impl Editor {
         };
         // SAFETY: `window` lives in the returned `Editor`, and `close` destroys the plugin's
         // editor before the window. So the window outlives the plugin's use of it.
-        let attached = unsafe { gui.set_parent(&plugin, window.clap_window()) };
+        let attached = unsafe { gui.set_parent(&plugin, clap_window(window.handle())) };
         if attached.is_err() || gui.show(&plugin).is_err() {
             gui.destroy(&plugin);
             return Err("the plugin couldn't show its editor".into());

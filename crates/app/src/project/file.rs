@@ -8,7 +8,7 @@ use super::{Project, SourceSettings, TrackSettings, load_wav};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use foss_daw_engine::{Command, Processor, Synth};
-use foss_daw_plugin_host::{ClapPlugin, PluginHandle};
+use foss_daw_plugin_host::PluginHandle;
 use serde::{Deserialize, Serialize};
 
 /// The file format's version. Bump it whenever the format changes, so newer versions of
@@ -69,8 +69,6 @@ struct LoadedTrack {
     source: LoadedSource,
 }
 
-// Only a short list of these exists, while a file loads, so the size difference doesn't matter.
-#[expect(clippy::large_enum_variant)]
 enum LoadedSource {
     Ready(SourceSettings),
     Synth(Box<Synth>),
@@ -78,7 +76,7 @@ enum LoadedSource {
         path: String,
         id: String,
         handle: PluginHandle,
-        plugin: ClapPlugin,
+        plugin: Box<dyn Processor>,
     },
 }
 
@@ -203,7 +201,7 @@ impl Project {
                     self.plugins.push((slot, handle));
                     commands.push(Command::SetSlot {
                         slot,
-                        processor: Box::new(plugin),
+                        processor: plugin,
                     });
                     SourceSettings::Plugin { slot, path, id }
                 }

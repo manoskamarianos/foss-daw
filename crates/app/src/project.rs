@@ -148,7 +148,7 @@ impl Project {
             path: path.to_string(),
             id: info.id.clone(),
         };
-        Ok(self.add_slot_track(info.name.clone(), source, Box::new(plugin), 1.0))
+        Ok(self.add_slot_track(info.name.clone(), source, plugin, 1.0))
     }
 
     /// The first track that plays a processor, which receives the keyboard's notes.

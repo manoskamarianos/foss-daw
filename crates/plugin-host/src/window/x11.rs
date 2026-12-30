@@ -3,7 +3,7 @@
 //! This uses its own connection to the X server, separate from the app's main window.
 //! The plugin opens yet another connection and puts its own window inside ours.
 
-use clack_extensions::gui::{GuiApiType, Window};
+use super::NativeHandle;
 use std::error::Error;
 use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
@@ -14,9 +14,6 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
-
-/// The windowing system plugins must support to show their editor in this window.
-pub const API: GuiApiType<'static> = GuiApiType::X11;
 
 pub struct NativeWindow {
     connection: RustConnection,
@@ -89,9 +86,9 @@ impl NativeWindow {
         Ok(native)
     }
 
-    /// The window, in the form CLAP's `set_parent` wants.
-    pub fn clap_window(&self) -> Window<'static, 'static> {
-        Window::from_x11_handle(self.window.into())
+    /// The window, as plugins know it.
+    pub fn handle(&self) -> NativeHandle {
+        NativeHandle::X11(self.window)
     }
 
     /// Resizes the window, e.g. when the plugin asks for a different size.

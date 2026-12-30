@@ -85,7 +85,8 @@ fn parse_command(input: &str, project: &mut Project) -> Result<Command, String> 
     }
 }
 
-/// Plays a note through the first plugin in a `.clap` file and saves it to `plugin-test.wav`.
+/// Plays a note through the first plugin in a `.clap` or `.vst3` file and saves it to
+/// `plugin-test.wav`, then checks saving, loading and removing it.
 fn plugin_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let sample_rate = 48_000;
     let plugins = foss_daw_plugin_host::list_plugins(path)?;
@@ -168,12 +169,46 @@ fn plugin_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Opens a plugin's editor for a few seconds, keeping it running, then closes it.
+fn editor_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let sample_rate = 48_000.0;
+    let (mut engine, mut handle) = Engine::new(sample_rate);
+    let mut project = Project::new(sample_rate);
+    for command in project.add_plugin(path)? {
+        handle.send(command)?;
+    }
+    engine.render(512, 2);
+
+    project.toggle_editor(0)?;
+    println!(
+        "Editor open for {}. It closes in 3 seconds.",
+        project.tracks()[0].name
+    );
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) && project.is_editor_open(0) {
+        project.poll_plugins();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    if !project.is_editor_open(0) {
+        return Err("the editor closed by itself".into());
+    }
+    project.toggle_editor(0)?;
+    if project.is_editor_open(0) {
+        return Err("the editor didn't close".into());
+    }
+    println!("Editor closed cleanly.");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = arg_value("--render") {
         return render_to_wav(&path);
     }
     if let Some(path) = arg_value("--plugin-test") {
         return plugin_test(&path);
+    }
+    if let Some(path) = arg_value("--editor-test") {
+        return editor_test(&path);
     }
     if let Some(path) = arg_value("--list-plugins") {
         for plugin in foss_daw_plugin_host::list_plugins(&path)? {
