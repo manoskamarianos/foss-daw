@@ -1,8 +1,12 @@
-//! The egui window. Only drawing and input: all project logic lives in `project`.
+//! The window. Only drawing and input: all project logic lives in `project`.
+//!
+//! Everything is drawn with our own components (`ui-kit`), never egui's defaults, so the
+//! look can change without touching this file.
 
 use crate::project::Project;
 use eframe::egui;
 use foss_daw_engine::{Command, EngineHandle};
+use foss_daw_ui_kit::{Theme, widgets as w};
 
 /// Computer keys laid out like a piano, starting at middle C (note 60).
 const PIANO_KEYS: [(egui::Key, u8); 13] = [
@@ -58,9 +62,9 @@ impl DawApp {
     /// The project file name, with Save and Load.
     fn file_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Project:");
-            ui.add(egui::TextEdit::singleline(&mut self.project_path).desired_width(300.0));
-            if ui.button("Save").clicked() {
+            w::dim_label(ui, "Project");
+            w::text_field(ui, &mut self.project_path, 300.0);
+            if w::button(ui, "Save").clicked() {
                 match self.project.save(&self.project_path) {
                     Ok(warnings) => {
                         self.error = None;
@@ -69,7 +73,7 @@ impl DawApp {
                     Err(e) => self.error = Some(e),
                 }
             }
-            if ui.button("Load").clicked() {
+            if w::button(ui, "Load").clicked() {
                 match self.project.load(&self.project_path) {
                     Ok(loaded) => {
                         self.warnings = loaded.warnings;
@@ -80,30 +84,32 @@ impl DawApp {
             }
         });
         for warning in &self.warnings {
-            ui.colored_label(egui::Color32::YELLOW, warning);
+            w::warning_text(ui, warning);
         }
     }
 
     fn transport_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Play").clicked() {
-                self.playing = true;
-                self.send(Command::Play);
+            // Lit while playing; clicking it again stops, like the space bar in most DAWs.
+            if w::toggle(ui, &mut self.playing, "Play").changed() {
+                let command = if self.playing {
+                    Command::Play
+                } else {
+                    Command::Stop
+                };
+                self.send(command);
             }
-            if ui.button("Stop").clicked() {
+            if w::button(ui, "Stop").clicked() {
                 self.playing = false;
                 self.send(Command::Stop);
             }
 
             let mut tempo = self.project.tempo();
-            let tempo_field = egui::DragValue::new(&mut tempo)
-                .range(20.0..=300.0)
-                .speed(0.5)
-                .suffix(" BPM");
-            if ui.add(tempo_field).changed() {
+            if w::number_field(ui, &mut tempo, 20.0..=300.0, " BPM").changed() {
                 let command = self.project.set_tempo(tempo);
                 self.send(command);
             }
+            self.playhead(ui);
         });
     }
 
@@ -115,33 +121,38 @@ impl DawApp {
         let bar = (beats / 4.0) as u64 + 1; // 4 beats per bar, counted from 1
         let beat = (beats % 4.0) as u64 + 1;
 
-        ui.monospace(format!(
-            "{minutes:02}:{:05.2}   Bar {bar}, beat {beat}",
-            seconds % 60.0
-        ));
+        w::value_label(
+            ui,
+            &format!(
+                "{minutes:02}:{:05.2}   Bar {bar}, beat {beat}",
+                seconds % 60.0
+            ),
+        );
     }
 
     fn track_list(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Add track").clicked() {
-            // Give each new track a different pitch, so you can tell them apart.
-            let frequency = 220.0 * (self.project.tracks().len() + 1) as f32;
-            let command = self.project.add_sine(frequency);
-            self.send(command);
-        }
-        if ui.button("Add synth track").clicked() {
-            let result = self.project.add_synth();
-            self.apply(result);
-        }
         ui.horizontal(|ui| {
-            ui.label("Plugin (.clap or .vst3):");
-            ui.add(egui::TextEdit::singleline(&mut self.plugin_path).desired_width(400.0));
-            if ui.button("Add plugin track").clicked() {
+            if w::button(ui, "Add sine track").clicked() {
+                // Give each new track a different pitch, so you can tell them apart.
+                let frequency = 220.0 * (self.project.tracks().len() + 1) as f32;
+                let command = self.project.add_sine(frequency);
+                self.send(command);
+            }
+            if w::button(ui, "Add synth track").clicked() {
+                let result = self.project.add_synth();
+                self.apply(result);
+            }
+        });
+        ui.horizontal(|ui| {
+            w::dim_label(ui, "Plugin (.clap or .vst3)");
+            w::text_field(ui, &mut self.plugin_path, 400.0);
+            if w::button(ui, "Add plugin track").clicked() {
                 let result = self.project.add_plugin(&self.plugin_path);
                 self.apply(result);
             }
         });
         if let Some(error) = &self.error {
-            ui.colored_label(egui::Color32::RED, error);
+            w::error_text(ui, error);
         }
 
         // Removing changes the list, so remember the click and do it after the loop.
@@ -152,34 +163,27 @@ impl DawApp {
             let name = format!("{}. {}", index + 1, track.name);
 
             ui.horizontal(|ui| {
-                ui.label(name);
+                ui.add_sized([180.0, 20.0], |ui: &mut egui::Ui| w::label(ui, &name));
 
-                if ui
-                    .add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Gain"))
-                    .changed()
-                {
+                let gain_knob = w::knob(ui, &mut gain, 0.0..=1.0, 0.5)
+                    .on_hover_text(format!("Gain {:.0}%", gain * 100.0));
+                if gain_knob.changed() {
                     let command = self.project.set_gain(index, gain);
                     self.send(command);
                 }
-                if ui
-                    .add(egui::Slider::new(&mut pan, -1.0..=1.0).text("Pan"))
-                    .changed()
-                {
+                let pan_knob = w::knob(ui, &mut pan, -1.0..=1.0, 0.0).on_hover_text(pan_text(pan));
+                if pan_knob.changed() {
                     let command = self.project.set_pan(index, pan);
                     self.send(command);
                 }
                 if self.project.has_editor(index) {
-                    let label = if self.project.is_editor_open(index) {
-                        "Close editor"
-                    } else {
-                        "Editor"
-                    };
-                    if ui.button(label).clicked() {
+                    let mut open = self.project.is_editor_open(index);
+                    if w::toggle(ui, &mut open, "Editor").changed() {
                         let result = self.project.toggle_editor(index);
                         self.error = result.err();
                     }
                 }
-                if ui.button("Remove").clicked() {
+                if w::button(ui, "Remove").clicked() {
                     remove = Some(index);
                 }
             });
@@ -236,13 +240,13 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("foss-daw");
-            ui.label(
+            w::heading(ui, "foss-daw");
+            w::dim_label(
+                ui,
                 "Add a synth or plugin track, then play notes with A–K (W E T Y U for black keys).",
             );
             self.file_bar(ui);
             self.transport_bar(ui);
-            self.playhead(ui);
             ui.separator();
             self.track_list(ui);
             self.keyboard(ui);
@@ -266,7 +270,11 @@ impl eframe::App for DawApp {
 }
 
 /// Opens the window and runs until it's closed.
-pub fn run(project: Project, handle: EngineHandle) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    project: Project,
+    handle: EngineHandle,
+    theme: Theme,
+) -> Result<(), Box<dyn std::error::Error>> {
     let home = std::env::var("HOME").unwrap_or_default();
     let app = DawApp {
         project,
@@ -280,7 +288,22 @@ pub fn run(project: Project, handle: EngineHandle) -> Result<(), Box<dyn std::er
     eframe::run_native(
         "foss-daw",
         eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(|cc| {
+            theme.apply(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )?;
     Ok(())
+}
+
+/// A pan position as text: "Center", "30% L" or "30% R".
+fn pan_text(pan: f32) -> String {
+    let percent = (pan.abs() * 100.0).round();
+    if percent == 0.0 {
+        "Pan: Center".to_string()
+    } else if pan < 0.0 {
+        format!("Pan: {percent:.0}% L")
+    } else {
+        format!("Pan: {percent:.0}% R")
+    }
 }

@@ -1,6 +1,7 @@
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use foss_daw_engine::{Command, Engine, EngineHandle};
+use foss_daw_ui_kit::Theme;
 mod project;
 mod ui;
 use project::Project;
@@ -210,6 +211,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = arg_value("--editor-test") {
         return editor_test(&path);
     }
+    if let Some(path) = arg_value("--write-theme") {
+        // A starting point for your own theme: edit the file, then run with --theme.
+        std::fs::write(&path, Theme::default().to_json())?;
+        println!("Wrote the default theme to {path}");
+        return Ok(());
+    }
+    let theme = match arg_value("--theme") {
+        Some(path) => Theme::from_json(&std::fs::read_to_string(&path)?)?,
+        None => Theme::default(),
+    };
     if let Some(path) = arg_value("--list-plugins") {
         for plugin in foss_daw_plugin_host::list_plugins(&path)? {
             println!("{}  ({})", plugin.name, plugin.id);
@@ -264,7 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|arg| arg == "--terminal") {
         run_terminal(project, handle)
     } else {
-        ui::run(project, handle)
+        ui::run(project, handle, theme)
     }
 }
 
