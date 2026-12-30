@@ -1,15 +1,9 @@
 //! Stand-in for the OSes where editor windows aren't written yet (Windows and macOS).
 //! Everything builds; opening an editor just reports that it isn't supported.
 
-use clack_extensions::gui::{GuiApiType, Window};
+use super::NativeHandle;
 use std::convert::Infallible;
 use std::error::Error;
-
-pub const API: GuiApiType<'static> = if cfg!(target_os = "windows") {
-    GuiApiType::WIN32
-} else {
-    GuiApiType::COCOA
-};
 
 /// Can never be created: `Infallible` has no values.
 pub struct NativeWindow(Infallible);
@@ -19,7 +13,7 @@ impl NativeWindow {
         Err("plugin editors aren't supported on this OS yet".into())
     }
 
-    pub fn clap_window(&self) -> Window<'static, 'static> {
+    pub fn handle(&self) -> NativeHandle {
         match self.0 {}
     }
 

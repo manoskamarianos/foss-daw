@@ -25,7 +25,7 @@ struct DawApp {
     project: Project,
     handle: EngineHandle,
     playing: bool,
-    /// The `.clap` file the "Add plugin track" button loads.
+    /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
     plugin_path: String,
     /// The project file Save and Load use.
     project_path: String,
@@ -133,7 +133,7 @@ impl DawApp {
             self.apply(result);
         }
         ui.horizontal(|ui| {
-            ui.label("Plugin:");
+            ui.label("Plugin (.clap or .vst3):");
             ui.add(egui::TextEdit::singleline(&mut self.plugin_path).desired_width(400.0));
             if ui.button("Add plugin track").clicked() {
                 let result = self.project.add_plugin(&self.plugin_path);

@@ -8,6 +8,9 @@ license.workspace = true
 clack-extensions = { version = "0.2.0", features = ["clack-host", "audio-ports", "gui", "state", "timer"] }
 clack-host = "0.2.0"
 foss-daw-engine = { version = "0.1.0", path = "../engine" }
+libloading = "0.8"
+rtrb = "0.4"
+vst3 = "0.3"
 
 # File watching (`posix-fd`) only exists on Unix-like systems.
 [target.'cfg(unix)'.dependencies]
