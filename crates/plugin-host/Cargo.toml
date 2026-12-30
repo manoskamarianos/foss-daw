@@ -1,0 +1,19 @@
+[package]
+name = "foss-daw-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clack-extensions = { version = "0.2.0", features = ["clack-host", "audio-ports", "gui", "timer"] }
+clack-host = "0.2.0"
+foss-daw-engine = { version = "0.1.0", path = "../engine" }
+
+# File watching (`posix-fd`) only exists on Unix-like systems.
+[target.'cfg(unix)'.dependencies]
+clack-extensions = { version = "0.2.0", features = ["posix-fd"] }
+libc = "0.2"
+
+# Editor windows on Linux are X11 windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"

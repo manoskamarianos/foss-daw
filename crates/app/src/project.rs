@@ -1,17 +1,26 @@
 //! The real project: everything the app knows about the song.
 //! The engine only ever gets compiled copies of it.
 
-use foss_daw_engine::{Clip, Command, Sine, Source, Track};
+use foss_daw_engine::{Clip, Command, MAX_SLOTS, Sine, Source, Synth, Track};
+use foss_daw_plugin_host::PluginHandle;
 use std::sync::Arc;
 
 /// What a track plays, as the app remembers it.
 pub enum SourceSettings {
-    Sine { frequency: f32 },
-    Clip { samples: Arc<[f32]>, start: u64 },
+    Sine {
+        frequency: f32,
+    },
+    Clip {
+        samples: Arc<[f32]>,
+        start: u64,
+    },
+    /// A processor (the built-in synth or a plugin) living in this engine slot.
+    Slot(usize),
 }
 
 /// The app's own copy of each track.
 pub struct TrackSettings {
+    pub name: String,
     pub source: SourceSettings,
     pub gain: f32,
     pub pan: f32,
@@ -21,6 +30,13 @@ pub struct Project {
     sample_rate: f32,
     tempo: f64,
     tracks: Vec<TrackSettings>,
+    /// The next never-used engine slot.
+    next_slot: usize,
+    /// Slots that were used and have been freed again, ready for reuse.
+    free_slots: Vec<usize>,
+    /// The main-thread halves of loaded plugins, with their slots.
+    /// Each must stay alive until the engine has handed its processor back.
+    plugins: Vec<(usize, PluginHandle)>,
 }
 
 impl Project {
@@ -29,6 +45,9 @@ impl Project {
             sample_rate,
             tempo: 120.0,
             tracks: Vec::new(),
+            next_slot: 0,
+            free_slots: Vec::new(),
+            plugins: Vec::new(),
         }
     }
 
@@ -44,7 +63,7 @@ impl Project {
         &self.tracks
     }
 
-    // Each change updates the project and returns the command for the engine.
+    // Each change updates the project and returns the commands for the engine.
 
     pub fn set_tempo(&mut self, bpm: f64) -> Command {
         self.tempo = bpm;
@@ -53,6 +72,7 @@ impl Project {
 
     pub fn add_sine(&mut self, frequency: f32) -> Command {
         self.tracks.push(TrackSettings {
+            name: format!("Sine {frequency} Hz"),
             source: SourceSettings::Sine { frequency },
             gain: 0.2,
             pan: 0.0,
@@ -63,12 +83,131 @@ impl Project {
     pub fn add_clip(&mut self, path: &str, beat: f64) -> Result<Command, String> {
         let samples = load_wav(path, self.sample_rate as u32).map_err(|e| e.to_string())?;
         let start = (beat * 60.0 / self.tempo * self.sample_rate as f64) as u64;
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
         self.tracks.push(TrackSettings {
+            name,
             source: SourceSettings::Clip { samples, start },
             gain: 1.0,
             pan: 0.0,
         });
         Ok(Command::SetTracks(self.build_tracks()))
+    }
+
+    /// Adds a track playing the built-in synth.
+    pub fn add_synth(&mut self) -> Result<Vec<Command>, String> {
+        let slot = self.take_slot()?;
+        let synth = Box::new(Synth::new(self.sample_rate));
+        Ok(self.add_slot_track("Synth".to_string(), slot, synth, 0.5))
+    }
+
+    /// Loads the first plugin in a `.clap` file and adds a track playing it.
+    pub fn add_plugin(&mut self, path: &str) -> Result<Vec<Command>, String> {
+        let plugins = foss_daw_plugin_host::list_plugins(path).map_err(|e| e.to_string())?;
+        let info = plugins.first().ok_or("no plugins in this file")?;
+        let slot = self.take_slot()?;
+        let (handle, plugin) =
+            foss_daw_plugin_host::load_plugin(path, &info.id, self.sample_rate as f64)
+                .map_err(|e| e.to_string())?;
+        self.plugins.push((slot, handle));
+        Ok(self.add_slot_track(info.name.clone(), slot, Box::new(plugin), 1.0))
+    }
+
+    /// The first track that plays a processor, which receives the keyboard's notes.
+    pub fn instrument_track(&self) -> Option<usize> {
+        self.tracks
+            .iter()
+            .position(|t| matches!(t.source, SourceSettings::Slot(_)))
+    }
+
+    /// Removes a track. A processor it played is taken out of its slot too.
+    ///
+    /// A plugin isn't shut down here: the engine is still running it. It's finished off in
+    /// [`Project::slot_freed`], once the engine has handed it back.
+    pub fn remove_track(&mut self, index: usize) -> Vec<Command> {
+        if index >= self.tracks.len() {
+            return Vec::new();
+        }
+        // Close the editor right away; the plugin itself shuts down a moment later.
+        if let Some(plugin) = self.plugin_mut(index) {
+            plugin.close_editor();
+        }
+        let removed = self.tracks.remove(index);
+        let mut commands = vec![Command::SetTracks(self.build_tracks())];
+        if let SourceSettings::Slot(slot) = removed.source {
+            commands.push(Command::ClearSlot { slot });
+        }
+        commands
+    }
+
+    /// Called once the engine has handed back the processor from `slot`, and it has been
+    /// dropped. Shuts down the plugin's main-thread half, if it was a plugin, and lets the
+    /// slot be used again.
+    pub fn slot_freed(&mut self, slot: usize) {
+        // Dropping the handle deactivates and destroys the plugin. That must come after its
+        // processor is gone, which is why this waits for the engine.
+        self.plugins.retain(|(s, _)| *s != slot);
+        self.free_slots.push(slot);
+    }
+
+    /// Answers requests from every loaded plugin. Call it regularly on the main thread.
+    pub fn poll_plugins(&mut self) {
+        for (_, handle) in &mut self.plugins {
+            handle.poll();
+        }
+    }
+
+    /// Whether any plugins are loaded.
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
+    /// Whether a track plays a plugin that has an editor.
+    pub fn has_editor(&self, track: usize) -> bool {
+        self.plugin(track).is_some_and(PluginHandle::has_editor)
+    }
+
+    pub fn is_editor_open(&self, track: usize) -> bool {
+        self.plugin(track).is_some_and(PluginHandle::is_editor_open)
+    }
+
+    /// Whether any plugin editor is open. Editors need frequent polling to stay smooth.
+    pub fn any_editor_open(&self) -> bool {
+        self.plugins.iter().any(|(_, p)| p.is_editor_open())
+    }
+
+    /// Opens a track's plugin editor, or closes it if it's open.
+    pub fn toggle_editor(&mut self, track: usize) -> Result<(), String> {
+        let title = format!("{} — foss-daw", self.tracks[track].name);
+        let plugin = self.plugin_mut(track).ok_or("this track has no plugin")?;
+        if plugin.is_editor_open() {
+            plugin.close_editor();
+            Ok(())
+        } else {
+            plugin.open_editor(&title)
+        }
+    }
+
+    /// The plugin a track plays, if any.
+    fn plugin(&self, track: usize) -> Option<&PluginHandle> {
+        let SourceSettings::Slot(slot) = self.tracks.get(track)?.source else {
+            return None;
+        };
+        self.plugins
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, p)| p)
+    }
+
+    fn plugin_mut(&mut self, track: usize) -> Option<&mut PluginHandle> {
+        let SourceSettings::Slot(slot) = self.tracks.get(track)?.source else {
+            return None;
+        };
+        self.plugins
+            .iter_mut()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, p)| p)
     }
 
     pub fn set_gain(&mut self, track: usize, gain: f32) -> Command {
@@ -81,7 +220,42 @@ impl Project {
         Command::SetPan { track, pan }
     }
 
+    /// Reserves a free engine slot, reusing freed ones first.
+    fn take_slot(&mut self) -> Result<usize, String> {
+        if let Some(slot) = self.free_slots.pop() {
+            return Ok(slot);
+        }
+        if self.next_slot >= MAX_SLOTS {
+            return Err(format!("no free slots: the limit is {MAX_SLOTS}"));
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        Ok(slot)
+    }
+
+    /// Adds a track that plays `processor`, and returns the two commands that make it happen:
+    /// first put the processor into its slot, then send the new track list.
+    fn add_slot_track(
+        &mut self,
+        name: String,
+        slot: usize,
+        processor: Box<dyn foss_daw_engine::Processor>,
+        gain: f32,
+    ) -> Vec<Command> {
+        self.tracks.push(TrackSettings {
+            name,
+            source: SourceSettings::Slot(slot),
+            gain,
+            pan: 0.0,
+        });
+        vec![
+            Command::SetSlot { slot, processor },
+            Command::SetTracks(self.build_tracks()),
+        ]
+    }
+
     /// Compiles the track settings into tracks the engine can play.
+    /// Processors aren't part of this: they stay in their slots.
     fn build_tracks(&self) -> Vec<Track> {
         self.tracks
             .iter()
@@ -93,6 +267,7 @@ impl Project {
                     SourceSettings::Clip { samples, start } => {
                         Source::Clip(Clip::new(Arc::clone(samples), *start))
                     }
+                    SourceSettings::Slot(slot) => Source::Slot(*slot),
                 };
                 Track::new(source).with_gain(s.gain).with_pan(s.pan)
             })

@@ -4,16 +4,50 @@ use crate::project::Project;
 use eframe::egui;
 use foss_daw_engine::{Command, EngineHandle};
 
+/// Computer keys laid out like a piano, starting at middle C (note 60).
+const PIANO_KEYS: [(egui::Key, u8); 13] = [
+    (egui::Key::A, 60),
+    (egui::Key::W, 61),
+    (egui::Key::S, 62),
+    (egui::Key::E, 63),
+    (egui::Key::D, 64),
+    (egui::Key::F, 65),
+    (egui::Key::T, 66),
+    (egui::Key::G, 67),
+    (egui::Key::Y, 68),
+    (egui::Key::H, 69),
+    (egui::Key::U, 70),
+    (egui::Key::J, 71),
+    (egui::Key::K, 72),
+];
+
 struct DawApp {
     project: Project,
     handle: EngineHandle,
     playing: bool,
+    /// The `.clap` file the "Add plugin track" button loads.
+    plugin_path: String,
+    /// The last error to show the user, if any.
+    error: Option<String>,
 }
 
 impl DawApp {
     fn send(&mut self, command: Command) {
         if let Err(err) = self.handle.send(command) {
             eprintln!("{err}");
+        }
+    }
+
+    /// Sends a project change's commands, or shows its error.
+    fn apply(&mut self, result: Result<Vec<Command>, String>) {
+        match result {
+            Ok(commands) => {
+                self.error = None;
+                for command in commands {
+                    self.send(command);
+                }
+            }
+            Err(err) => self.error = Some(err),
         }
     }
 
@@ -61,13 +95,31 @@ impl DawApp {
             let command = self.project.add_sine(frequency);
             self.send(command);
         }
+        if ui.button("Add synth track").clicked() {
+            let result = self.project.add_synth();
+            self.apply(result);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Plugin:");
+            ui.add(egui::TextEdit::singleline(&mut self.plugin_path).desired_width(400.0));
+            if ui.button("Add plugin track").clicked() {
+                let result = self.project.add_plugin(&self.plugin_path);
+                self.apply(result);
+            }
+        });
+        if let Some(error) = &self.error {
+            ui.colored_label(egui::Color32::RED, error);
+        }
 
+        // Removing changes the list, so remember the click and do it after the loop.
+        let mut remove = None;
         for index in 0..self.project.tracks().len() {
             let track = &self.project.tracks()[index];
             let (mut gain, mut pan) = (track.gain, track.pan);
+            let name = format!("{}. {}", index + 1, track.name);
 
             ui.horizontal(|ui| {
-                ui.label(format!("Track {}", index + 1));
+                ui.label(name);
 
                 if ui
                     .add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Gain"))
@@ -83,7 +135,67 @@ impl DawApp {
                     let command = self.project.set_pan(index, pan);
                     self.send(command);
                 }
+                if self.project.has_editor(index) {
+                    let label = if self.project.is_editor_open(index) {
+                        "Close editor"
+                    } else {
+                        "Editor"
+                    };
+                    if ui.button(label).clicked() {
+                        let result = self.project.toggle_editor(index);
+                        self.error = result.err();
+                    }
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(index);
+                }
             });
+        }
+        if let Some(index) = remove {
+            for command in self.project.remove_track(index) {
+                self.send(command);
+            }
+        }
+    }
+
+    fn keyboard(&mut self, ui: &mut egui::Ui) {
+        // Letters typed into a text field are text, not notes.
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let Some(track) = self.project.instrument_track() else {
+            return; // no instrument track yet
+        };
+
+        let commands: Vec<Command> = ui.ctx().input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        ..
+                    } => {
+                        let (_, note) = PIANO_KEYS.iter().find(|(k, _)| k == key)?;
+                        Some(if *pressed {
+                            Command::NoteOn {
+                                track,
+                                note: *note,
+                                velocity: 0.8,
+                            }
+                        } else {
+                            Command::NoteOff { track, note: *note }
+                        })
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+
+        for command in commands {
+            self.send(command);
         }
     }
 }
@@ -92,24 +204,42 @@ impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("foss-daw");
+            ui.label(
+                "Add a synth or plugin track, then play notes with A–K (W E T Y U for black keys).",
+            );
             self.transport_bar(ui);
             self.playhead(ui);
             ui.separator();
             self.track_list(ui);
+            self.keyboard(ui);
         });
         if self.playing {
             ui.ctx().request_repaint();
+        } else if self.project.any_editor_open() {
+            // An open editor runs on our polling: its timers and input need ~60 checks a second.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.project.has_plugins() {
+            // Plugins' requests are answered once per frame, so keep frames coming.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        self.handle.collect_garbage();
+        // Free what the engine sent back first: a removed plugin's handle must go after it.
+        self.handle
+            .collect_garbage(|slot| self.project.slot_freed(slot));
+        self.project.poll_plugins();
     }
 }
 
 /// Opens the window and runs until it's closed.
 pub fn run(project: Project, handle: EngineHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let home = std::env::var("HOME").unwrap_or_default();
     let app = DawApp {
         project,
         handle,
         playing: false,
+        plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
+        error: None,
     };
     eframe::run_native(
         "foss-daw",

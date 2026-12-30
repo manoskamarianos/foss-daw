@@ -85,9 +85,71 @@ fn parse_command(input: &str, project: &mut Project) -> Result<Command, String> 
     }
 }
 
+/// Plays a note through the first plugin in a `.clap` file and saves it to `plugin-test.wav`.
+fn plugin_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let sample_rate = 48_000;
+    let plugins = foss_daw_plugin_host::list_plugins(path)?;
+    let plugin = plugins.first().ok_or("no plugins in this file")?;
+    println!("Playing middle C through {} ...", plugin.name);
+
+    // Load it the same way the UI's "Add plugin track" button does.
+    // The project keeps the plugin's main-thread half alive while the engine plays it.
+    let (mut engine, mut handle) = Engine::new(sample_rate as f32);
+    let mut project = Project::new(sample_rate as f32);
+    for command in project.add_plugin(path)? {
+        handle.send(command)?;
+    }
+    handle.send(Command::NoteOn {
+        track: 0,
+        note: 60,
+        velocity: 0.8,
+    })?;
+    // 1.5 seconds of the held note, then release it and let it ring out for half a second.
+    let mut audio = engine.render(sample_rate as usize * 3 / 2, 2);
+    handle.send(Command::NoteOff { track: 0, note: 60 })?;
+    audio.extend(engine.render(sample_rate as usize / 2, 2));
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create("plugin-test.wav", spec)?;
+    for sample in &audio {
+        writer.write_sample(*sample)?;
+    }
+    writer.finalize()?;
+
+    let peak = audio.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    println!("Wrote plugin-test.wav (peak level {peak:.3})");
+
+    // Remove the track, the same way the UI's "Remove" button does, and check the
+    // plugin is shut down: processor handed back first, then its main-thread half dropped.
+    for command in project.remove_track(0) {
+        handle.send(command)?;
+    }
+    engine.render(512, 2);
+    handle.collect_garbage(|slot| project.slot_freed(slot));
+    if project.has_plugins() {
+        return Err("the plugin was not shut down after removing its track".into());
+    }
+    println!("Removed the plugin track; the plugin shut down cleanly.");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = arg_value("--render") {
         return render_to_wav(&path);
+    }
+    if let Some(path) = arg_value("--plugin-test") {
+        return plugin_test(&path);
+    }
+    if let Some(path) = arg_value("--list-plugins") {
+        for plugin in foss_daw_plugin_host::list_plugins(&path)? {
+            println!("{}  ({})", plugin.name, plugin.id);
+        }
+        return Ok(());
     }
 
     let host = cpal::default_host();
@@ -164,7 +226,8 @@ fn run_terminal(
             }
             Err(err) => eprintln!("{err}"),
         }
-        handle.collect_garbage();
+        handle.collect_garbage(|slot| project.slot_freed(slot));
+        project.poll_plugins();
     }
 
     Ok(())
