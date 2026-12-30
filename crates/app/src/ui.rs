@@ -111,6 +111,8 @@ impl DawApp {
             ui.colored_label(egui::Color32::RED, error);
         }
 
+        // Removing changes the list, so remember the click and do it after the loop.
+        let mut remove = None;
         for index in 0..self.project.tracks().len() {
             let track = &self.project.tracks()[index];
             let (mut gain, mut pan) = (track.gain, track.pan);
@@ -133,7 +135,26 @@ impl DawApp {
                     let command = self.project.set_pan(index, pan);
                     self.send(command);
                 }
+                if self.project.has_editor(index) {
+                    let label = if self.project.is_editor_open(index) {
+                        "Close editor"
+                    } else {
+                        "Editor"
+                    };
+                    if ui.button(label).clicked() {
+                        let result = self.project.toggle_editor(index);
+                        self.error = result.err();
+                    }
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(index);
+                }
             });
+        }
+        if let Some(index) = remove {
+            for command in self.project.remove_track(index) {
+                self.send(command);
+            }
         }
     }
 
@@ -194,8 +215,19 @@ impl eframe::App for DawApp {
         });
         if self.playing {
             ui.ctx().request_repaint();
+        } else if self.project.any_editor_open() {
+            // An open editor runs on our polling: its timers and input need ~60 checks a second.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.project.has_plugins() {
+            // Plugins' requests are answered once per frame, so keep frames coming.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        self.handle.collect_garbage();
+        // Free what the engine sent back first: a removed plugin's handle must go after it.
+        self.handle
+            .collect_garbage(|slot| self.project.slot_freed(slot));
+        self.project.poll_plugins();
     }
 }
 

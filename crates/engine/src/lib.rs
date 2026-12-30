@@ -317,6 +317,10 @@ pub enum Command {
         slot: usize,
         processor: Box<dyn Processor>,
     },
+    /// Empties a slot. Its processor goes back to the main thread to be freed.
+    ClearSlot {
+        slot: usize,
+    },
     SetGain {
         track: usize,
         gain: f32,
@@ -339,7 +343,11 @@ pub enum Command {
 /// Things the engine has finished with and sends back, so the main thread frees them.
 enum Garbage {
     Tracks(Vec<Track>),
-    Processor(Box<dyn Processor>),
+    /// A processor, and the slot it came out of.
+    Processor {
+        slot: usize,
+        processor: Box<dyn Processor>,
+    },
 }
 
 /// Struct for handling communication to and from the engine
@@ -358,12 +366,18 @@ impl EngineHandle {
     }
 
     /// Frees the old track lists and processors the engine sent back. Must run on the main thread.
-    pub fn collect_garbage(&mut self) {
+    ///
+    /// `slot_freed` is called with the slot number of every processor freed, so the caller can
+    /// finish shutting it down (for a plugin: drop its main-thread half, which must come last).
+    pub fn collect_garbage(&mut self, mut slot_freed: impl FnMut(usize)) {
         while let Ok(old) = self.garbage.pop() {
             match old {
                 Garbage::Tracks(tracks) => drop(tracks),
-                // Dropping a plugin processor here also stops it, on the main thread.
-                Garbage::Processor(processor) => drop(processor),
+                Garbage::Processor { slot, processor } => {
+                    // Dropping a plugin processor here also stops it, on the main thread.
+                    drop(processor);
+                    slot_freed(slot);
+                }
             }
         }
     }
@@ -437,7 +451,18 @@ impl Engine {
                         None => Some(processor),
                     };
                     if let Some(old) = old {
-                        self.throw_away(Garbage::Processor(old));
+                        self.throw_away(Garbage::Processor {
+                            slot,
+                            processor: old,
+                        });
+                    }
+                }
+                Command::ClearSlot { slot } => {
+                    if let Some(old) = self.slots.get_mut(slot).and_then(Option::take) {
+                        self.throw_away(Garbage::Processor {
+                            slot,
+                            processor: old,
+                        });
                     }
                 }
                 Command::SetGain { track, gain } => {
@@ -653,7 +678,7 @@ mod tests {
         handle.send(Command::SetTracks(tracks(3))).unwrap();
         assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
 
-        handle.collect_garbage();
+        handle.collect_garbage(|_| {});
     }
 
     #[test]
@@ -767,7 +792,7 @@ mod tests {
             last_block.iter().any(|&s| s != 0.0),
             "last partial block is silent"
         );
-        handle.collect_garbage();
+        handle.collect_garbage(|_| {});
     }
 
     /// Puts a synth into `slot` and returns a track that plays it.
@@ -816,7 +841,7 @@ mod tests {
         engine.render(512, 2);
 
         assert!(
-            matches!(handle.garbage.pop(), Ok(Garbage::Processor(_))),
+            matches!(handle.garbage.pop(), Ok(Garbage::Processor { .. })),
             "the old synth was not sent back"
         );
     }
@@ -827,6 +852,24 @@ mod tests {
         synth_track(&mut handle, MAX_SLOTS + 1);
         engine.render(512, 2);
 
-        assert!(matches!(handle.garbage.pop(), Ok(Garbage::Processor(_))));
+        assert!(matches!(
+            handle.garbage.pop(),
+            Ok(Garbage::Processor { .. })
+        ));
+    }
+
+    #[test]
+    fn clearing_a_slot_returns_its_processor_and_reports_the_slot() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        synth_track(&mut handle, 3);
+        engine.render(512, 2);
+
+        handle.send(Command::ClearSlot { slot: 3 }).unwrap();
+        engine.render(512, 2);
+
+        let mut freed = Vec::new();
+        handle.collect_garbage(|slot| freed.push(slot));
+        assert_eq!(freed, vec![3]);
+        assert!(engine.slots[3].is_none(), "the slot was not emptied");
     }
 }

@@ -1,12 +1,20 @@
 //! Plugin hosting. Everything CLAP-specific lives here.
 
+mod editor;
+mod main_thread;
+
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::gui::{GuiSize, HostGui, HostGuiImpl, PluginGui};
+use clack_extensions::timer::{HostTimer, PluginTimer};
 use clack_host::events::Match;
 use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent};
 use clack_host::prelude::*;
+use editor::Editor;
 use foss_daw_engine::{MAX_BLOCK, Processor};
+use main_thread::HostMainThread;
 use std::error::Error;
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Basic information about one plugin inside a plugin file.
 pub struct PluginInfo {
@@ -38,23 +46,74 @@ pub fn list_plugins(path: &str) -> Result<Vec<PluginInfo>, Box<dyn Error>> {
     Ok(plugins)
 }
 
-// The host's side of the conversation. Plugins can call these to ask the host for things.
-// For this first test we ignore every request.
+// The host's side of the conversation. Plugins call these to ask the host for things.
+//
+// They can be called from any thread, including the audio thread, so each one only sets a
+// flag. The main thread checks the flags in `PluginHandle::poll`.
 
-struct HostShared;
+#[derive(Default)]
+struct HostShared {
+    /// The plugin wants `on_main_thread` to be called.
+    callback_requested: AtomicBool,
+    /// The plugin wants to be deactivated and reactivated.
+    restart_requested: AtomicBool,
+    /// The size the plugin wants its editor to be, packed into a `u64`. 0 means no request.
+    requested_editor_size: AtomicU64,
+    /// The plugin's editor closed on its own.
+    editor_closed: AtomicBool,
+}
 
 impl<'a> SharedHandler<'a> for HostShared {
-    fn request_restart(&self) {}
-    fn request_process(&self) {}
-    fn request_callback(&self) {}
+    fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::Release);
+    }
+
+    fn request_process(&self) {
+        // We run every slot on every block, so the plugin is always being processed.
+    }
+
+    fn request_callback(&self) {
+        self.callback_requested.store(true, Ordering::Release);
+    }
+}
+
+impl HostGuiImpl for HostShared {
+    fn resize_hints_changed(&self) {
+        // Our editor windows aren't resizable by the user, so hints don't matter yet.
+    }
+
+    fn request_resize(&self, new_size: GuiSize) -> Result<(), HostError> {
+        self.requested_editor_size
+            .store(new_size.pack_to_u64(), Ordering::Release);
+        Ok(())
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        Err(HostError::Message("the host opens editors itself"))
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        Err(HostError::Message("the host closes editors itself"))
+    }
+
+    fn closed(&self, _was_destroyed: bool) {
+        self.editor_closed.store(true, Ordering::Release);
+    }
 }
 
 struct Host;
 
 impl HostHandlers for Host {
     type Shared<'a> = HostShared;
-    type MainThread<'a> = ();
+    type MainThread<'a> = HostMainThread;
     type AudioProcessor<'a> = ();
+
+    /// Tells plugins which extensions the host offers.
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
+        builder.register::<HostGui>().register::<HostTimer>();
+        #[cfg(unix)]
+        builder.register::<clack_extensions::posix_fd::HostPosixFd>();
+    }
 }
 
 /// The channel count of each audio port, for either inputs or outputs.
@@ -82,7 +141,104 @@ const MAX_EVENTS: usize = 256;
 /// CLAP splits a plugin in two: this part must stay on the main thread, while its
 /// [`ClapPlugin`] runs on the audio thread. Keep this alive as long as the plugin is used.
 pub struct PluginHandle {
-    _instance: PluginInstance<Host>,
+    instance: PluginInstance<Host>,
+    /// The plugin's extensions we use, if it has them.
+    gui: Option<PluginGui>,
+    timer: Option<PluginTimer>,
+    #[cfg(unix)]
+    posix_fd: Option<clack_extensions::posix_fd::PluginPosixFd>,
+    /// The editor window, while it's open.
+    editor: Option<Editor>,
+}
+
+impl PluginHandle {
+    /// Whether the plugin has an editor at all.
+    pub fn has_editor(&self) -> bool {
+        self.gui.is_some()
+    }
+
+    pub fn is_editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    /// Opens the plugin's editor in a window titled `title`. Does nothing if it's already open.
+    pub fn open_editor(&mut self, title: &str) -> Result<(), String> {
+        if self.editor.is_some() {
+            return Ok(());
+        }
+        let gui = self.gui.ok_or("this plugin has no editor")?;
+        self.editor = Some(Editor::open(&mut self.instance, gui, title)?);
+        Ok(())
+    }
+
+    pub fn close_editor(&mut self) {
+        if let Some(editor) = self.editor.take() {
+            editor.close(&mut self.instance);
+        }
+    }
+
+    /// Answers the plugin's requests, and keeps its editor running.
+    /// Call it regularly on the main thread: every UI frame, and often while an editor is open.
+    pub fn poll(&mut self) {
+        self.answer_requests();
+        self.run_timers();
+        #[cfg(unix)]
+        self.run_fds();
+        self.poll_editor();
+    }
+
+    fn run_timers(&mut self) {
+        let Some(timer) = self.timer else { return };
+        // Collect first, then call: the plugin may add or remove timers while it handles one.
+        let due = self.instance.access_handler(|host| host.due_timers());
+        let plugin = self.instance.plugin_handle();
+        for id in due {
+            timer.on_timer(&plugin, id);
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_fds(&mut self) {
+        let Some(posix_fd) = self.posix_fd else {
+            return;
+        };
+        let ready = self.instance.access_handler(|host| host.ready_fds());
+        let plugin = self.instance.plugin_handle();
+        for (fd, flags) in ready {
+            posix_fd.on_fd(&plugin, fd, flags);
+        }
+    }
+
+    fn poll_editor(&mut self) {
+        let (closed, size) = self.instance.access_shared_handler(|shared| {
+            (
+                shared.editor_closed.swap(false, Ordering::AcqRel),
+                shared.requested_editor_size.swap(0, Ordering::AcqRel),
+            )
+        });
+        let Some(editor) = &self.editor else { return };
+        if closed || editor.close_requested() {
+            self.close_editor();
+        } else if size != 0 {
+            editor.resize(&mut self.instance, GuiSize::unpack_from_u64(size));
+        }
+    }
+
+    fn answer_requests(&mut self) {
+        let (callback, restart) = self.instance.access_shared_handler(|shared| {
+            (
+                shared.callback_requested.swap(false, Ordering::AcqRel),
+                shared.restart_requested.swap(false, Ordering::AcqRel),
+            )
+        });
+        if callback {
+            self.instance.call_on_main_thread_callback();
+        }
+        if restart {
+            // Restarting means deactivating and reactivating the plugin. Not supported yet.
+            eprintln!("a plugin asked to be restarted; this isn't supported yet");
+        }
+    }
 }
 
 /// The audio-thread half of a loaded plugin: a CLAP plugin the engine can run as a [`Processor`].
@@ -117,8 +273,13 @@ pub fn load_plugin(
         env!("CARGO_PKG_VERSION"),
     )?;
     let id = CString::new(plugin_id)?;
-    let mut instance =
-        PluginInstance::<Host>::new(|_| HostShared, |_| (), &entry, &id, &host_info)?;
+    let mut instance = PluginInstance::<Host>::new(
+        |_| HostShared::default(),
+        |_| HostMainThread::default(),
+        &entry,
+        &id,
+        &host_info,
+    )?;
 
     // 2. Ask the plugin which audio ports it has.
     let input_channels = port_channels(&mut instance, true);
@@ -154,12 +315,21 @@ pub fn load_plugin(
         events: EventBuffer::with_capacity(MAX_EVENTS),
         output_events: EventBuffer::with_capacity(MAX_EVENTS),
     };
-    Ok((
-        PluginHandle {
-            _instance: instance,
-        },
-        plugin,
-    ))
+    // 5. Look up the extensions we use, before the instance moves into the handle.
+    let handle = instance.plugin_handle();
+    let gui = handle.get_extension::<PluginGui>();
+    let timer = handle.get_extension::<PluginTimer>();
+    #[cfg(unix)]
+    let posix_fd = handle.get_extension();
+    let handle = PluginHandle {
+        instance,
+        gui,
+        timer,
+        #[cfg(unix)]
+        posix_fd,
+        editor: None,
+    };
+    Ok((handle, plugin))
 }
 
 /// A CLAP note address: port 0, channel 0, the given key, any note ID.
@@ -249,5 +419,12 @@ impl Processor for ClapPlugin {
         let plugin_right = &main.get(1).unwrap_or(&main[0])[..frames];
         left.copy_from_slice(plugin_left);
         right.copy_from_slice(plugin_right);
+    }
+}
+
+impl Drop for PluginHandle {
+    fn drop(&mut self) {
+        // The editor must be destroyed while the plugin still exists.
+        self.close_editor();
     }
 }

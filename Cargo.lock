@@ -1300,6 +1300,8 @@ dependencies = [
  "clack-extensions",
  "clack-host",
  "foss-daw-engine",
+ "libc",
+ "x11rb",
 ]
 
 [[package]]

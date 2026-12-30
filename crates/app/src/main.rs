@@ -123,6 +123,18 @@ fn plugin_test(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     let peak = audio.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
     println!("Wrote plugin-test.wav (peak level {peak:.3})");
+
+    // Remove the track, the same way the UI's "Remove" button does, and check the
+    // plugin is shut down: processor handed back first, then its main-thread half dropped.
+    for command in project.remove_track(0) {
+        handle.send(command)?;
+    }
+    engine.render(512, 2);
+    handle.collect_garbage(|slot| project.slot_freed(slot));
+    if project.has_plugins() {
+        return Err("the plugin was not shut down after removing its track".into());
+    }
+    println!("Removed the plugin track; the plugin shut down cleanly.");
     Ok(())
 }
 
@@ -214,7 +226,8 @@ fn run_terminal(
             }
             Err(err) => eprintln!("{err}"),
         }
-        handle.collect_garbage();
+        handle.collect_garbage(|slot| project.slot_freed(slot));
+        project.poll_plugins();
     }
 
     Ok(())
