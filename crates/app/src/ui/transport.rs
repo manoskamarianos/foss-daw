@@ -1,6 +1,7 @@
 //! The bar along the top: transport controls on the left, the project file on the right.
 
 use super::{BEATS_PER_BAR, DawApp};
+use crate::project::Ticks;
 use eframe::egui;
 use foss_daw_engine::Command;
 use foss_daw_ui_kit::widgets as w;
@@ -15,18 +16,40 @@ impl DawApp {
             }
             ui.separator();
 
-            // Lit while playing; clicking it again stops, like the space bar in most DAWs.
-            if w::toggle(ui, &mut self.playing, "Play").changed() {
-                let command = if self.playing {
-                    Command::Play
-                } else {
-                    Command::Stop
-                };
+            // Lit while playing; clicking it again stops, like the space bar.
+            let mut playing = self.playing;
+            if w::toggle(ui, &mut playing, "Play")
+                .on_hover_text("Play / stop (Space)")
+                .changed()
+            {
+                self.toggle_play();
+            }
+            if w::button(ui, "Stop")
+                .on_hover_text("Back to where Play started. Again: back to bar 1")
+                .clicked()
+            {
+                self.stop();
+            }
+            let mut looping = self.project.looping();
+            let loop_hint = if self.project.loop_range().is_some() {
+                "Loop on and off. Shift+drag on the ruler to change it"
+            } else {
+                "Shift+drag on the ruler to set a loop"
+            };
+            if w::toggle(ui, &mut looping, "Loop")
+                .on_hover_text(loop_hint)
+                .changed()
+            {
+                let command = self.project.set_looping(looping);
                 self.send(command);
             }
-            if w::button(ui, "Stop").clicked() {
-                self.playing = false;
-                self.send(Command::Stop);
+            let mut click = self.project.metronome();
+            if w::toggle(ui, &mut click, "Click")
+                .on_hover_text("Metronome")
+                .changed()
+            {
+                let command = self.project.set_metronome(click);
+                self.send(command);
             }
 
             let mut tempo = self.project.tempo();
@@ -53,6 +76,49 @@ impl DawApp {
     }
 
     /// Where playback is, as a clock time and as bar and beat.
+    /// Starts playing from the playhead.
+    fn play(&mut self) {
+        self.playing = true;
+        self.send(Command::Play);
+    }
+
+    /// Stops. While playing it goes back to where Play started; when already stopped, back
+    /// to bar 1.
+    pub(super) fn stop(&mut self) {
+        if !self.playing {
+            self.play_start = 0;
+        }
+        self.playing = false;
+        self.send(Command::Stop);
+        self.send(Command::Locate(self.play_start));
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.stop();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Moves the playhead, playing or not. Play starts there from now on.
+    pub(super) fn locate(&mut self, tick: Ticks) {
+        self.play_start = tick.max(0);
+        self.send(Command::Locate(self.play_start));
+    }
+
+    /// Space starts and stops, unless you're typing.
+    pub(super) fn space_key(&mut self, ui: &egui::Ui) {
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        // Taken before any widget sees it, or a focused button would be clicked as well.
+        let space = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        if space {
+            self.toggle_play();
+        }
+    }
+
     fn position(&self, ui: &mut egui::Ui) {
         let seconds = self.handle.position() as f64 / self.project.sample_rate() as f64;
         let beats = self.position_beats();
