@@ -401,7 +401,17 @@ impl Track {
 pub enum Command {
     SetFrequency(f32),
     Play,
+    /// Stops playback where it is, releasing the notes the sequence started. Send
+    /// [`Command::Locate`] as well to move somewhere else.
     Stop,
+    /// Moves the playhead to a tick, playing or not. Notes that were sounding are released.
+    Locate(i64),
+    /// Plays this stretch, in ticks, over and over: on reaching its end, playback jumps
+    /// back to its start. Playback that starts after the end just carries on. `None` stops
+    /// looping.
+    SetLoop(Option<(i64, i64)>),
+    /// Turns the metronome on or off. It starts off.
+    SetMetronome(bool),
     SetTempo(f64),
     SetTracks(Vec<Track>),
     /// Replaces the notes that play: every track's, sorted by tick. The old ones go back to
@@ -530,6 +540,9 @@ pub struct Engine {
     meters: [Meter; MAX_METERED_TRACKS],
     master_meter: Meter,
     master_gain: f32,
+    metronome: bool,
+    /// The stretch to loop, in ticks, if looping is on.
+    loop_range: Option<(i64, i64)>,
     master_inserts: Vec<Insert>,
     /// The mix of all tracks for the current block. Allocated once, in `new`.
     master_left: Vec<f32>,
@@ -558,6 +571,8 @@ impl Engine {
             meters: [Meter::default(); MAX_METERED_TRACKS],
             master_meter: Meter::default(),
             master_gain: 1.0,
+            metronome: false,
+            loop_range: None,
             master_inserts: Vec::new(),
             master_left: vec![0.0; MAX_BLOCK],
             master_right: vec![0.0; MAX_BLOCK],
@@ -579,9 +594,17 @@ impl Engine {
                 Command::Stop => {
                     self.release_held_notes();
                     self.transport.playing = false;
-                    self.transport.position = 0;
                 }
                 Command::SetTempo(bpm) => self.transport.tempo = bpm,
+                Command::Locate(tick) => {
+                    self.release_held_notes();
+                    self.transport.position = self.transport.frame_of(tick);
+                }
+                Command::SetLoop(range) => {
+                    // An empty or backwards range would loop forever on nothing.
+                    self.loop_range = range.filter(|(start, end)| end > start);
+                }
+                Command::SetMetronome(on) => self.metronome = on,
                 Command::SetTracks(tracks) => {
                     let old = std::mem::replace(&mut self.tracks, tracks);
                     // Tracks that are gone stop showing a level.
@@ -663,8 +686,18 @@ impl Engine {
         }
 
         // The sound card's buffer can be any size, so split it into blocks we can handle.
-        for block in buffer.chunks_mut(MAX_BLOCK * channels) {
-            self.process_block(block, channels);
+        // A loop's end splits a block too: up to the end, then on from the start.
+        for mut block in buffer.chunks_mut(MAX_BLOCK * channels) {
+            while !block.is_empty() {
+                let frames = block.len() / channels;
+                let loop_end = self.frames_until_loop_end().filter(|&n| n <= frames);
+                let (now, rest) = block.split_at_mut(loop_end.unwrap_or(frames) * channels);
+                self.process_block(now, channels);
+                if loop_end.is_some() {
+                    self.jump_to_loop_start();
+                }
+                block = rest;
+            }
         }
 
         self.position
@@ -758,7 +791,7 @@ impl Engine {
             let mut right = self.master_right[i] * self.master_gain;
 
             if self.transport.playing {
-                if self.transport.is_on_beat() {
+                if self.metronome && self.transport.is_on_beat() {
                     let click = self.click.next_sample() * 0.2;
                     left += click;
                     right += click;
@@ -770,6 +803,28 @@ impl Engine {
         }
         self.master_meter
             .report(&master, sample_rate, self.levels.master());
+    }
+
+    /// How many frames until the loop's end, if it's looping and playback hasn't passed the
+    /// end. Never 0: at the end, it has already jumped.
+    fn frames_until_loop_end(&self) -> Option<usize> {
+        let (start, end) = self.loop_range?;
+        let end = self.transport.frame_of(end);
+        // A loop too short to hold a single frame would jump forever.
+        if !self.transport.playing || self.transport.frame_of(start) >= end {
+            return None;
+        }
+        let position = self.transport.position;
+        // Starting after the end plays straight on.
+        (position < end).then(|| (end - position) as usize)
+    }
+
+    /// Back to the loop's start, releasing the notes that were sounding.
+    fn jump_to_loop_start(&mut self) {
+        if let Some((start, _)) = self.loop_range {
+            self.release_held_notes();
+            self.transport.position = self.transport.frame_of(start);
+        }
     }
 
     /// Renders the frames in `range` of the block starting at timeline frame `start`, on
@@ -895,6 +950,7 @@ mod tests {
     fn render_fills_both_channels_equally() {
         let (mut engine, mut handle) = Engine::new(48_000.0);
 
+        handle.send(Command::SetMetronome(true)).unwrap();
         handle.send(Command::Play).unwrap();
 
         let audio = engine.render(48_000, 2);
@@ -910,6 +966,7 @@ mod tests {
     fn metronome_beeps_once_per_beat() {
         let (mut engine, mut handle) = Engine::new(48_000.0);
 
+        handle.send(Command::SetMetronome(true)).unwrap();
         handle.send(Command::Play).unwrap();
 
         let audio = engine.render(96_000, 1);
@@ -1447,6 +1504,84 @@ mod tests {
         let ons = heard.iter().filter(|(_, _, on)| *on).count();
         assert_eq!(ons, 2);
         assert_eq!(heard[1..3], [(24_000, 60, false), (24_000, 60, true)]);
+    }
+
+    #[test]
+    fn the_metronome_starts_off() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle.send(Command::Play).unwrap();
+
+        let audio = engine.render(4_800, 2);
+
+        assert!(audio.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn stop_stays_where_it_stopped_and_locate_moves() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle.send(Command::Play).unwrap();
+        engine.render(1_000, 2);
+        handle.send(Command::Stop).unwrap();
+        engine.render(512, 2);
+        assert_eq!(handle.position(), 1_000);
+
+        handle.send(Command::Locate(TICKS_PER_BEAT)).unwrap();
+        engine.render(512, 2);
+        assert_eq!(handle.position(), 24_000, "one beat at 120 BPM");
+    }
+
+    #[test]
+    fn locating_releases_the_notes_that_are_sounding() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        let sequence = vec![on(0, 60), off(TICKS_PER_BEAT * 8, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle.send(Command::Play).unwrap();
+        engine.render(1_024, 2);
+
+        handle.send(Command::Locate(TICKS_PER_BEAT * 4)).unwrap();
+        engine.render(512, 2);
+
+        assert_eq!(heard.lock().unwrap()[1], (1_024, 60, false));
+    }
+
+    #[test]
+    fn a_loop_plays_its_notes_again_and_releases_them_at_the_end() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        // A note held past the loop's end.
+        let sequence = vec![on(0, 60), off(TICKS_PER_BEAT * 2, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle
+            .send(Command::SetLoop(Some((0, TICKS_PER_BEAT))))
+            .unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(60_000, 2); // two and a half times round
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                (0, 60, true),
+                (24_000, 60, false),
+                (24_000, 60, true),
+                (48_000, 60, false),
+                (48_000, 60, true),
+            ]
+        );
+        assert_eq!(handle.position(), 12_000, "halfway round the third time");
+    }
+
+    #[test]
+    fn playback_after_the_loop_end_carries_on() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle
+            .send(Command::SetLoop(Some((0, TICKS_PER_BEAT))))
+            .unwrap();
+        handle.send(Command::Locate(TICKS_PER_BEAT * 2)).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(24_000, 2);
+
+        assert_eq!(handle.position(), 72_000);
     }
 
     #[test]

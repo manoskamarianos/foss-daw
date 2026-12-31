@@ -4,7 +4,9 @@
 //! Ctrl + wheel zooms around the mouse; Shift + wheel (or swiping sideways) scrolls along
 //! time. Regions are drawn and edited in `regions.rs`.
 
+use super::regions::snap;
 use super::{BEATS_PER_BAR, DawApp};
+use crate::project::{TICKS_PER_BEAT, Ticks};
 use eframe::egui::{
     self, Align, Align2, FontId, Layout, Painter, Rect, Sense, Stroke, Ui, UiBuilder,
 };
@@ -44,7 +46,12 @@ impl DawApp {
         let lanes = Rect::from_x_y_ranges(left..=area.right(), ruler_bottom..=area.bottom());
         draw_grid(&on_timeline, view, lanes, &theme);
         let ruler = Rect::from_x_y_ranges(left..=area.right(), area.top()..=ruler_bottom);
+        let looping = self.project.looping();
+        if let Some(range) = self.project.loop_range() {
+            draw_loop(&on_timeline, view, ruler, range, looping, &theme);
+        }
         draw_ruler(&on_timeline, view, ruler, &theme);
+        self.ruler_input(ui, ruler);
         painter.hline(
             area.x_range(),
             ruler_bottom,
@@ -89,6 +96,43 @@ impl DawApp {
         // The playhead goes last, so it's drawn over everything.
         let x = self.timeline.x_of(self.position_beats(), left);
         on_timeline.vline(x, area.y_range(), Stroke::new(1.5, colors.playhead));
+    }
+
+    /// Click or drag on the ruler to move the playhead; Shift+drag to set the loop. Both
+    /// snap to the grid, unless Alt is held.
+    fn ruler_input(&mut self, ui: &mut Ui, ruler: Rect) {
+        let response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        let Some(pos) = response.interact_pointer_pos() else {
+            self.loop_drag = None;
+            return;
+        };
+        let at = |app: &Self| {
+            let beat = app.timeline.beat_at(pos.x, ruler.left());
+            snap(&app.timeline, beat, f64::round, app.free_placement)
+        };
+        let shift = ui.input(|i| i.modifiers.shift);
+        if response.drag_started() && shift {
+            self.loop_drag = Some(at(self));
+        }
+        if let Some(origin) = self.loop_drag {
+            let tick = at(self);
+            let range = (origin.min(tick), origin.max(tick));
+            if response.dragged() && self.project.loop_range() != Some(range) {
+                let command = self.project.set_loop_range(origin, tick);
+                self.send(command);
+            }
+            if response.drag_stopped() {
+                self.loop_drag = None;
+            }
+        } else if (response.is_pointer_button_down_on() && !shift) || response.clicked() {
+            let tick = at(self);
+            if tick != self.play_start {
+                self.locate(tick);
+            }
+        }
     }
 
     /// One track's row. Adds its lane to `rows`; returns true if its remove button was clicked.
@@ -156,6 +200,28 @@ pub(super) fn draw_grid(painter: &Painter, view: &TimelineView, area: Rect, them
             theme.colors.grid
         };
         painter.vline(x, area.y_range(), Stroke::new(1.0, color));
+    }
+}
+
+/// The loop's stretch on the ruler: bright while looping is on, faint while it's off.
+fn draw_loop(
+    painter: &Painter,
+    view: &TimelineView,
+    ruler: Rect,
+    (start, end): (Ticks, Ticks),
+    on: bool,
+    theme: &Theme,
+) {
+    let x = |tick: Ticks| view.x_of(tick as f64 / TICKS_PER_BEAT as f64, ruler.left());
+    let band = Rect::from_x_y_ranges(x(start)..=x(end), ruler.y_range());
+    let color = if on {
+        theme.colors.accent
+    } else {
+        theme.colors.text_dim
+    };
+    painter.rect_filled(band, 0.0, color.gamma_multiply(0.35));
+    for edge in [band.left(), band.right()] {
+        painter.vline(edge, ruler.y_range(), Stroke::new(1.5, color));
     }
 }
 

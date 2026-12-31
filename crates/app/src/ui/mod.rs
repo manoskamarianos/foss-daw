@@ -61,6 +61,10 @@ struct DawApp {
     drag: Option<regions::RegionDrag>,
     /// Where "Split here" cuts: the spot that was right-clicked.
     split_at: crate::project::Ticks,
+    /// Where Play starts, and where Stop goes back to.
+    play_start: crate::project::Ticks,
+    /// Where a Shift+drag on the ruler began, while it sets the loop.
+    loop_drag: Option<crate::project::Ticks>,
     /// Alt is held: regions go exactly where the mouse is, not onto the grid.
     free_placement: bool,
     /// The region open in the piano roll, if any.
@@ -220,6 +224,8 @@ impl eframe::App for DawApp {
         let now = ui.input(|i| i.time);
         self.update_meters(now);
 
+        self.space_key(ui);
+
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
             .frame(theme.panel_frame())
@@ -291,6 +297,8 @@ pub fn run(
         drag: None,
         split_at: 0,
         free_placement: false,
+        play_start: 0,
+        loop_drag: None,
         piano_roll: None,
         bottom: None,
         meters: Vec::new(),

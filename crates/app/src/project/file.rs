@@ -34,6 +34,12 @@ struct ProjectFile {
     /// The master fader, linear. Optional, so files without it load at 0 dB.
     #[serde(default = "unity")]
     master_gain: f32,
+    /// Optional, so files without it load with the metronome off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    metronome: bool,
+    /// The loop's stretch, in ticks, and whether looping is on. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "loop")]
+    loop_range: Option<LoopFile>,
     /// The unit region and note times are saved in. Files without it are in 960ths.
     #[serde(default = "default_ticks_per_beat")]
     ticks_per_beat: Ticks,
@@ -115,6 +121,14 @@ enum SourceFile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<String>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LoopFile {
+    start: Ticks,
+    end: Ticks,
+    #[serde(default, skip_serializing_if = "is_false")]
+    on: bool,
 }
 
 /// An effect in a chain. Saved as e.g. `{ "name": "Utility", "type": "utility", "gain": 1.0 }`.
@@ -248,6 +262,12 @@ impl Project {
             version: VERSION,
             tempo: self.tempo,
             master_gain: self.master_gain,
+            metronome: self.metronome,
+            loop_range: self.loop_range.map(|(start, end)| LoopFile {
+                start,
+                end,
+                on: self.looping,
+            }),
             ticks_per_beat: TICKS_PER_BEAT,
             tracks,
             master_inserts: self
@@ -316,6 +336,19 @@ impl Project {
         commands.push(Command::SetTempo(file.tempo));
         self.master_gain = file.master_gain;
         commands.push(Command::SetMasterGain(file.master_gain));
+        commands.push(self.set_metronome(file.metronome));
+        let ticks_per_beat = file.ticks_per_beat.max(1);
+        let convert = |t: Ticks| t * TICKS_PER_BEAT / ticks_per_beat;
+        commands.push(match file.loop_range {
+            Some(range) => {
+                self.set_loop_range(convert(range.start), convert(range.end));
+                self.set_looping(range.on)
+            }
+            None => {
+                self.loop_range = None;
+                self.set_looping(false)
+            }
+        });
         for track in loaded {
             let source = match track.source {
                 LoadedSource::Ready(source) => source,
@@ -628,6 +661,9 @@ mod tests {
         project.set_gain(0, 0.7);
         project.set_pan(2, -0.5);
         project.set_master_gain(0.5);
+        project.set_metronome(true);
+        project.set_loop_range(4 * TICKS_PER_BEAT, 8 * TICKS_PER_BEAT);
+        project.set_looping(false);
 
         let path = temp_path("foss-daw-file-test.fdaw");
         project.save(&path).unwrap();
@@ -636,6 +672,12 @@ mod tests {
 
         assert_eq!(loaded.tempo(), 140.0);
         assert_eq!(loaded.master_gain(), 0.5);
+        assert!(loaded.metronome());
+        assert_eq!(
+            loaded.loop_range(),
+            Some((4 * TICKS_PER_BEAT, 8 * TICKS_PER_BEAT))
+        );
+        assert!(!loaded.looping(), "the loop was saved switched off");
         let summary = |p: &Project| -> Vec<(String, f32, f32)> {
             p.tracks()
                 .iter()

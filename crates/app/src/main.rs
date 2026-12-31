@@ -34,6 +34,7 @@ fn render_to_wav(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let channels = 2;
 
     let (mut engine, mut handle) = Engine::new(48_000.0);
+    handle.send(Command::SetMetronome(true))?; // the click is all it renders
     handle.send(Command::Play)?;
 
     let audio = engine.render(sample_rate as usize * 2, channels);

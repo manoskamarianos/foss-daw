@@ -71,6 +71,11 @@ pub struct Project {
     tempo: f64,
     /// The master fader, linear: 1.0 is 0 dB.
     master_gain: f32,
+    /// Whether the metronome clicks while playing.
+    metronome: bool,
+    /// The stretch to loop, in ticks, kept even while looping is off.
+    loop_range: Option<(Ticks, Ticks)>,
+    looping: bool,
     /// Effects on the whole mix, before the master fader.
     master_inserts: Vec<InsertSettings>,
     tracks: Vec<TrackSettings>,
@@ -93,6 +98,9 @@ impl Project {
             sample_rate,
             tempo: 120.0,
             master_gain: 1.0,
+            metronome: false,
+            loop_range: None,
+            looping: false,
             master_inserts: Vec::new(),
             tracks: Vec::new(),
             next_slot: 0,
@@ -116,6 +124,44 @@ impl Project {
     }
 
     // Each change updates the project and returns the commands for the engine.
+
+    pub fn metronome(&self) -> bool {
+        self.metronome
+    }
+
+    pub fn set_metronome(&mut self, on: bool) -> Command {
+        self.metronome = on;
+        Command::SetMetronome(on)
+    }
+
+    /// The loop's stretch, in ticks, whether or not looping is on.
+    pub fn loop_range(&self) -> Option<(Ticks, Ticks)> {
+        self.loop_range
+    }
+
+    pub fn looping(&self) -> bool {
+        self.looping
+    }
+
+    /// Sets the stretch to loop, either way round, and turns looping on. An empty
+    /// stretch clears the loop.
+    pub fn set_loop_range(&mut self, a: Ticks, b: Ticks) -> Command {
+        let (start, end) = (a.min(b).max(0), a.max(b).max(0));
+        self.loop_range = (end > start).then_some((start, end));
+        self.looping = self.loop_range.is_some();
+        self.loop_command()
+    }
+
+    /// Turns looping on or off. With no stretch set yet, it stays off.
+    pub fn set_looping(&mut self, on: bool) -> Command {
+        self.looping = on && self.loop_range.is_some();
+        self.loop_command()
+    }
+
+    /// What the engine should loop: the stretch, if looping is on.
+    fn loop_command(&self) -> Command {
+        Command::SetLoop(self.loop_range.filter(|_| self.looping))
+    }
 
     pub fn master_gain(&self) -> f32 {
         self.master_gain
@@ -561,6 +607,40 @@ mod tests {
                 muted: true
             }
         ));
+    }
+
+    #[test]
+    fn a_loop_can_be_drawn_either_way_and_turns_itself_on() {
+        let mut project = Project::new(48_000.0);
+        assert!(
+            !project.set_looping(true).is_set_loop_some(),
+            "no range yet"
+        );
+
+        let command = project.set_loop_range(8 * TICKS_PER_BEAT, 4 * TICKS_PER_BEAT);
+        assert_eq!(
+            project.loop_range(),
+            Some((4 * TICKS_PER_BEAT, 8 * TICKS_PER_BEAT))
+        );
+        assert!(project.looping());
+        assert!(command.is_set_loop_some());
+
+        assert!(!project.set_looping(false).is_set_loop_some());
+        assert!(project.loop_range().is_some(), "the range is kept");
+
+        project.set_loop_range(TICKS_PER_BEAT, TICKS_PER_BEAT);
+        assert_eq!(project.loop_range(), None, "an empty range clears it");
+        assert!(!project.looping());
+    }
+
+    trait IsSetLoop {
+        fn is_set_loop_some(&self) -> bool;
+    }
+
+    impl IsSetLoop for Command {
+        fn is_set_loop_some(&self) -> bool {
+            matches!(self, Command::SetLoop(Some(_)))
+        }
     }
 
     #[test]
