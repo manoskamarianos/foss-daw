@@ -54,6 +54,10 @@ pub struct TrackSettings {
     pub source: SourceSettings,
     pub gain: f32,
     pub pan: f32,
+    /// Silenced with its Mute button.
+    pub muted: bool,
+    /// Soloed: while any track is, only soloed tracks are heard.
+    pub soloed: bool,
     /// The regions on this track's timeline, bottom to top: later ones play over earlier ones.
     pub regions: Vec<Region>,
 }
@@ -61,6 +65,8 @@ pub struct TrackSettings {
 pub struct Project {
     sample_rate: f32,
     tempo: f64,
+    /// The master fader, linear: 1.0 is 0 dB.
+    master_gain: f32,
     tracks: Vec<TrackSettings>,
     /// The next never-used engine slot.
     next_slot: usize,
@@ -80,6 +86,7 @@ impl Project {
         Self {
             sample_rate,
             tempo: 120.0,
+            master_gain: 1.0,
             tracks: Vec::new(),
             next_slot: 0,
             free_slots: Vec::new(),
@@ -103,6 +110,15 @@ impl Project {
 
     // Each change updates the project and returns the commands for the engine.
 
+    pub fn master_gain(&self) -> f32 {
+        self.master_gain
+    }
+
+    pub fn set_master_gain(&mut self, gain: f32) -> Command {
+        self.master_gain = gain;
+        Command::SetMasterGain(gain)
+    }
+
     pub fn set_tempo(&mut self, bpm: f64) -> Command {
         self.tempo = bpm;
         Command::SetTempo(bpm)
@@ -115,6 +131,8 @@ impl Project {
             gain: 0.2,
             pan: 0.0,
             regions: Vec::new(),
+            muted: false,
+            soloed: false,
         });
         Command::SetTracks(self.build_tracks())
     }
@@ -135,6 +153,8 @@ impl Project {
             gain: 1.0,
             pan: 0.0,
             regions: Vec::new(),
+            muted: false,
+            soloed: false,
         });
         Ok(Command::SetTracks(self.build_tracks()))
     }
@@ -288,6 +308,39 @@ impl Project {
         Command::SetGain { track, gain }
     }
 
+    /// Mutes or unmutes a track.
+    pub fn set_mute(&mut self, track: usize, muted: bool) -> Command {
+        self.tracks[track].muted = muted;
+        Command::SetMute {
+            track,
+            muted: self.is_silenced(track),
+        }
+    }
+
+    /// Solos or unsolos a track. Solos add up: several tracks can be soloed at once.
+    /// `exclusive` (Ctrl+click) unsolos every other track first.
+    ///
+    /// One soloed track changes what every other track does, so the whole track list is
+    /// sent again, as a single command, rather than one command per track.
+    pub fn set_solo(&mut self, track: usize, soloed: bool, exclusive: bool) -> Command {
+        if exclusive {
+            for t in &mut self.tracks {
+                t.soloed = false;
+            }
+        }
+        self.tracks[track].soloed = soloed;
+        Command::SetTracks(self.build_tracks())
+    }
+
+    /// Whether a track can't be heard: it's muted, or other tracks are soloed and it isn't.
+    pub fn is_silenced(&self, track: usize) -> bool {
+        let Some(t) = self.tracks.get(track) else {
+            return true;
+        };
+        let any_solo = self.tracks.iter().any(|t| t.soloed);
+        t.muted || (any_solo && !t.soloed)
+    }
+
     pub fn set_pan(&mut self, track: usize, pan: f32) -> Command {
         self.tracks[track].pan = pan;
         Command::SetPan { track, pan }
@@ -327,6 +380,8 @@ impl Project {
             gain,
             pan: 0.0,
             regions: Vec::new(),
+            muted: false,
+            soloed: false,
         });
         vec![
             Command::SetSlot { slot, processor },
@@ -339,7 +394,8 @@ impl Project {
     fn build_tracks(&self) -> Vec<Track> {
         self.tracks
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(index, s)| {
                 let source = match &s.source {
                     SourceSettings::Sine { frequency } => {
                         Source::Sine(Sine::new(*frequency, self.sample_rate))
@@ -351,7 +407,10 @@ impl Project {
                         Source::Slot(*slot)
                     }
                 };
-                Track::new(source).with_gain(s.gain).with_pan(s.pan)
+                Track::new(source)
+                    .with_gain(s.gain)
+                    .with_pan(s.pan)
+                    .with_mute(self.is_silenced(index))
             })
             .collect()
     }
@@ -395,6 +454,85 @@ fn load_wav(path: &str, sample_rate: u32) -> Result<Arc<[f32]>, Box<dyn std::err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project with three sine tracks, and which of them can't be heard.
+    fn three_tracks() -> Project {
+        let mut project = Project::new(48_000.0);
+        for frequency in [220.0, 330.0, 440.0] {
+            project.add_sine(frequency);
+        }
+        project
+    }
+
+    fn silenced(project: &Project) -> Vec<bool> {
+        (0..project.tracks().len())
+            .map(|t| project.is_silenced(t))
+            .collect()
+    }
+
+    #[test]
+    fn mute_silences_only_its_track() {
+        let mut project = three_tracks();
+        let command = project.set_mute(1, true);
+
+        assert_eq!(silenced(&project), [false, true, false]);
+        assert!(matches!(
+            command,
+            Command::SetMute {
+                track: 1,
+                muted: true
+            }
+        ));
+    }
+
+    #[test]
+    fn solos_add_up() {
+        let mut project = three_tracks();
+        project.set_solo(0, true, false);
+        assert_eq!(silenced(&project), [false, true, true]);
+
+        project.set_solo(2, true, false);
+        assert_eq!(silenced(&project), [false, true, false]);
+
+        project.set_solo(0, false, false);
+        project.set_solo(2, false, false);
+        assert_eq!(silenced(&project), [false, false, false], "no solos left");
+    }
+
+    #[test]
+    fn an_exclusive_solo_unsolos_the_others() {
+        let mut project = three_tracks();
+        project.set_solo(0, true, false);
+        project.set_solo(1, true, true);
+
+        assert_eq!(silenced(&project), [true, false, true]);
+        assert!(!project.tracks()[0].soloed);
+    }
+
+    #[test]
+    fn a_muted_track_stays_silent_when_soloed() {
+        let mut project = three_tracks();
+        project.set_mute(0, true);
+        project.set_solo(0, true, false);
+
+        assert_eq!(silenced(&project), [true, true, true]);
+    }
+
+    #[test]
+    fn unmuting_while_another_track_is_soloed_stays_silent() {
+        let mut project = three_tracks();
+        project.set_solo(0, true, false);
+        project.set_mute(1, true);
+        let command = project.set_mute(1, false);
+
+        assert!(matches!(
+            command,
+            Command::SetMute {
+                track: 1,
+                muted: true
+            }
+        ));
+    }
 
     #[test]
     fn loads_a_mono_wav_as_stereo() {

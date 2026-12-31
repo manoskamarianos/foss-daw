@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// - 1: tracks only.
 /// - 2: regions and their notes. Version 1 files still load, with no regions.
+///   Mute, solo and the master gain were added later without a bump: older version 2
+///   apps can safely ignore them, and files without them load unmuted at 0 dB.
 const VERSION: u32 = 2;
 
 /// A whole project file.
@@ -26,14 +28,25 @@ const VERSION: u32 = 2;
 struct ProjectFile {
     version: u32,
     tempo: f64,
+    /// The master fader, linear. Optional, so files without it load at 0 dB.
+    #[serde(default = "unity")]
+    master_gain: f32,
     /// The unit region and note times are saved in. Files without it are in 960ths.
     #[serde(default = "default_ticks_per_beat")]
     ticks_per_beat: Ticks,
     tracks: Vec<TrackFile>,
 }
 
+fn unity() -> f32 {
+    1.0
+}
+
 fn default_ticks_per_beat() -> Ticks {
     TICKS_PER_BEAT
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +54,11 @@ struct TrackFile {
     name: String,
     gain: f32,
     pan: f32,
+    /// Optional, so files without them load unmuted and unsoloed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    muted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    soloed: bool,
     source: SourceFile,
     /// Only instrument tracks have any. Optional, so version 1 files still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +120,8 @@ struct LoadedTrack {
     name: String,
     gain: f32,
     pan: f32,
+    muted: bool,
+    soloed: bool,
     source: LoadedSource,
     regions: Vec<RegionFile>,
 }
@@ -143,6 +163,8 @@ impl Project {
                 name: track.name.clone(),
                 gain: track.gain,
                 pan: track.pan,
+                muted: track.muted,
+                soloed: track.soloed,
                 regions: track
                     .regions
                     .iter()
@@ -168,6 +190,7 @@ impl Project {
         let file = ProjectFile {
             version: VERSION,
             tempo: self.tempo,
+            master_gain: self.master_gain,
             ticks_per_beat: TICKS_PER_BEAT,
             tracks,
         };
@@ -223,6 +246,8 @@ impl Project {
         let mut commands = self.remove_all_tracks();
         self.tempo = file.tempo;
         commands.push(Command::SetTempo(file.tempo));
+        self.master_gain = file.master_gain;
+        commands.push(Command::SetMasterGain(file.master_gain));
         for track in loaded {
             let source = match track.source {
                 LoadedSource::Ready(source) => source,
@@ -255,6 +280,8 @@ impl Project {
                 gain: track.gain,
                 pan: track.pan,
                 regions: Vec::new(),
+                muted: track.muted,
+                soloed: track.soloed,
             });
             let index = self.tracks.len() - 1;
             self.load_regions(index, track.regions, file.ticks_per_beat, &mut warnings);
@@ -318,6 +345,8 @@ impl Project {
             name: track.name,
             gain: track.gain,
             pan: track.pan,
+            muted: track.muted,
+            soloed: track.soloed,
             source,
             regions: track.regions,
         })
@@ -428,6 +457,7 @@ mod tests {
         project.add_synth().unwrap();
         project.set_gain(0, 0.7);
         project.set_pan(2, -0.5);
+        project.set_master_gain(0.5);
 
         let path = temp_path("foss-daw-file-test.fdaw");
         project.save(&path).unwrap();
@@ -435,6 +465,7 @@ mod tests {
         let commands = loaded.load(&path).unwrap().commands;
 
         assert_eq!(loaded.tempo(), 140.0);
+        assert_eq!(loaded.master_gain(), 0.5);
         let summary = |p: &Project| -> Vec<(String, f32, f32)> {
             p.tracks()
                 .iter()
@@ -559,6 +590,25 @@ mod tests {
         project.load(&path).unwrap();
 
         assert!(project.tracks()[0].regions.is_empty());
+    }
+
+    #[test]
+    fn mute_and_solo_load_back_the_same() {
+        let mut project = Project::new(48_000.0);
+        project.add_sine(220.0);
+        project.add_sine(330.0);
+        project.set_mute(0, true);
+        project.set_solo(1, true, false);
+
+        let path = temp_path("foss-daw-mute-test.fdaw");
+        project.save(&path).unwrap();
+        let mut loaded = Project::new(48_000.0);
+        loaded.load(&path).unwrap();
+
+        let flags = |p: &Project| -> Vec<(bool, bool)> {
+            p.tracks().iter().map(|t| (t.muted, t.soloed)).collect()
+        };
+        assert_eq!(flags(&loaded), [(true, false), (false, true)]);
     }
 
     #[test]

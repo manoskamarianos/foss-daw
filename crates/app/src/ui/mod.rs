@@ -8,6 +8,7 @@
 
 mod arrange;
 mod browser;
+mod mixer;
 mod piano_roll;
 mod regions;
 mod transport;
@@ -15,7 +16,8 @@ mod transport;
 use crate::project::Project;
 use eframe::egui;
 use foss_daw_engine::{Command, EngineHandle, NoteEvent};
-use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
+use foss_daw_ui_kit::widgets::{self as w, MeterState};
+use foss_daw_ui_kit::{Theme, TimelineView};
 
 /// Computer keys laid out like a piano, starting at middle C (note 60).
 const PIANO_KEYS: [(egui::Key, u8); 13] = [
@@ -37,6 +39,13 @@ const PIANO_KEYS: [(egui::Key, u8); 13] = [
 /// Beats in a bar. Fixed at 4/4 until the project has a time signature.
 const BEATS_PER_BAR: f64 = 4.0;
 
+/// What the bottom panel shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bottom {
+    Mixer,
+    PianoRoll,
+}
+
 struct DawApp {
     project: Project,
     handle: EngineHandle,
@@ -56,6 +65,11 @@ struct DawApp {
     free_placement: bool,
     /// The region open in the piano roll, if any.
     piano_roll: Option<piano_roll::PianoRoll>,
+    /// What the bottom panel shows, if it's open.
+    bottom: Option<Bottom>,
+    /// What each track's meter shows, by track, and the master's.
+    meters: Vec<MeterState>,
+    master_meter: MeterState,
     /// The notes the engine was last sent, to tell when they need sending again.
     sequence: Vec<NoteEvent>,
     /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
@@ -99,6 +113,33 @@ impl DawApp {
         match self.handle.send(Command::SetSequence(sequence.clone())) {
             Ok(()) => self.sequence = sequence,
             Err(err) => eprintln!("{err}"),
+        }
+    }
+
+    /// The bottom panel: tabs to pick what it shows, then that.
+    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let mut tab = |ui: &mut egui::Ui, text: &str, which: Bottom| {
+                let mut on = self.bottom == Some(which);
+                if w::toggle(ui, &mut on, text).clicked() {
+                    self.bottom = Some(which);
+                }
+            };
+            tab(ui, "Mixer", Bottom::Mixer);
+            if self.piano_roll.is_some() {
+                tab(ui, "Piano roll", Bottom::PianoRoll);
+            }
+        });
+        ui.separator();
+        match self.bottom {
+            Some(Bottom::Mixer) => self.mixer(ui),
+            Some(Bottom::PianoRoll) => {
+                self.piano_roll(ui);
+                if self.piano_roll.is_none() {
+                    self.bottom = None; // its close button was clicked
+                }
+            }
+            None => {}
         }
     }
 
@@ -176,6 +217,8 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let theme = Theme::get(ui.ctx());
+        let now = ui.input(|i| i.time);
+        self.update_meters(now);
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
@@ -197,13 +240,13 @@ impl eframe::App for DawApp {
             // A copy, because the browser itself needs `self` (and dragging it closed sets this).
             .show_collapsible(ui, &mut show_browser, |ui| self.browser(ui));
         self.show_browser = show_browser;
-        if self.piano_roll.is_some() {
-            egui::Panel::bottom("piano roll")
+        if self.bottom.is_some() {
+            egui::Panel::bottom("bottom")
                 .frame(theme.panel_frame())
                 .resizable(true)
                 .default_size(theme.sizes.piano_roll_height)
                 .size_range(160.0..=800.0)
-                .show(ui, |ui| self.piano_roll(ui));
+                .show(ui, |ui| self.bottom_panel(ui));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.colors.background))
@@ -211,7 +254,8 @@ impl eframe::App for DawApp {
         self.keyboard(ui);
         self.send_sequence();
 
-        if self.playing {
+        let meters_moving = self.bottom == Some(Bottom::Mixer) && self.meters_active();
+        if self.playing || meters_moving {
             ui.ctx().request_repaint();
         } else if self.project.any_editor_open() {
             // An open editor runs on our polling: its timers and input need ~60 checks a second.
@@ -248,6 +292,9 @@ pub fn run(
         split_at: 0,
         free_placement: false,
         piano_roll: None,
+        bottom: None,
+        meters: Vec::new(),
+        master_meter: MeterState::default(),
         sequence: Vec::new(),
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
         project_path: "project.fdaw".to_string(),
