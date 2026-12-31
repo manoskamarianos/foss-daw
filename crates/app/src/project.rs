@@ -2,10 +2,17 @@
 //! The engine only ever gets compiled copies of it.
 
 mod file;
+mod notes;
+mod playback;
+mod regions;
 
 use foss_daw_engine::{Clip, Command, MAX_SLOTS, Processor, Sine, Source, Synth, Track};
 use foss_daw_plugin_host::PluginHandle;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+pub use notes::{MidiContent, NoteId};
+pub use regions::{ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
 
 /// What a track plays, as the app remembers it.
 pub enum SourceSettings {
@@ -47,6 +54,8 @@ pub struct TrackSettings {
     pub source: SourceSettings,
     pub gain: f32,
     pub pan: f32,
+    /// The regions on this track's timeline, bottom to top: later ones play over earlier ones.
+    pub regions: Vec<Region>,
 }
 
 pub struct Project {
@@ -60,6 +69,10 @@ pub struct Project {
     /// The main-thread halves of loaded plugins, with their slots.
     /// Each must stay alive until the engine has handed its processor back.
     plugins: Vec<(usize, PluginHandle)>,
+    /// What each region plays, by content ID.
+    contents: HashMap<ContentId, MidiContent>,
+    /// The last ID handed out to a region or a content.
+    next_id: u64,
 }
 
 impl Project {
@@ -71,6 +84,8 @@ impl Project {
             next_slot: 0,
             free_slots: Vec::new(),
             plugins: Vec::new(),
+            contents: HashMap::new(),
+            next_id: 0,
         }
     }
 
@@ -99,6 +114,7 @@ impl Project {
             source: SourceSettings::Sine { frequency },
             gain: 0.2,
             pan: 0.0,
+            regions: Vec::new(),
         });
         Command::SetTracks(self.build_tracks())
     }
@@ -118,6 +134,7 @@ impl Project {
             },
             gain: 1.0,
             pan: 0.0,
+            regions: Vec::new(),
         });
         Ok(Command::SetTracks(self.build_tracks()))
     }
@@ -187,6 +204,7 @@ impl Project {
             plugin.close_editor();
         }
         let removed = self.tracks.remove(index);
+        self.forget_regions(&removed.regions);
         removed
             .source
             .slot()
@@ -308,6 +326,7 @@ impl Project {
             source,
             gain,
             pan: 0.0,
+            regions: Vec::new(),
         });
         vec![
             Command::SetSlot { slot, processor },

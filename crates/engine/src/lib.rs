@@ -1,4 +1,5 @@
 use std::f32::consts::{FRAC_PI_4, TAU};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -160,6 +161,22 @@ pub const MAX_SLOTS: usize = 64;
 /// The engine's processor slots. `None` means the slot is empty.
 type Slots = Vec<Option<Box<dyn Processor>>>;
 
+/// Ticks in one beat: the unit note times come in. 960 divides evenly into halves, thirds,
+/// quarters, fifths and so on, so triplets and other tuplets land exactly.
+pub const TICKS_PER_BEAT: i64 = 960;
+
+/// One step of a sequence: a note starting or ending on a track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteEvent {
+    /// When it happens, in ticks from the start of the song.
+    pub tick: i64,
+    pub track: usize,
+    /// The MIDI note number: 60 is middle C.
+    pub pitch: u8,
+    /// `Some(velocity)` starts the note, `None` ends it.
+    pub velocity: Option<f32>,
+}
+
 /// Whether playback is running, where it is, and the tempo.
 pub struct Transport {
     playing: bool,
@@ -181,6 +198,12 @@ impl Transport {
     /// Converts the position from frames to beats, using the current tempo.
     pub fn position_in_beats(&self) -> f64 {
         self.position as f64 / self.sample_rate * self.tempo / 60.0
+    }
+
+    /// The first frame at or after a tick, using the current tempo.
+    fn frame_of(&self, tick: i64) -> u64 {
+        let frames_per_tick = self.sample_rate * 60.0 / (self.tempo * TICKS_PER_BEAT as f64);
+        (tick.max(0) as f64 * frames_per_tick).ceil() as u64
     }
 
     /// True during the first 50 ms of each beat, when the metronome sounds.
@@ -259,11 +282,12 @@ impl Track {
         self
     }
 
-    /// Renders the next `frames` frames into this track's buffers, with gain and panning applied.
-    /// `position` is where the block starts on the timeline, or `None` when stopped.
-    fn render(&mut self, frames: usize, position: Option<u64>, slots: &mut Slots) {
-        let left = &mut self.left[..frames];
-        let right = &mut self.right[..frames];
+    /// Renders the frames in `range` of the current block into this track's buffers, with gain
+    /// and panning applied. `position` is where `range` starts on the timeline, or `None` when
+    /// stopped.
+    fn render(&mut self, range: Range<usize>, position: Option<u64>, slots: &mut Slots) {
+        let left = &mut self.left[range.clone()];
+        let right = &mut self.right[range];
 
         match (&mut self.source, position) {
             // Instruments play whether or not the transport is running.
@@ -312,6 +336,9 @@ pub enum Command {
     Stop,
     SetTempo(f64),
     SetTracks(Vec<Track>),
+    /// Replaces the notes that play: every track's, sorted by tick. The old ones go back to
+    /// the main thread to be freed, and the notes the old sequence was holding are released.
+    SetSequence(Vec<NoteEvent>),
     /// Puts a processor into a slot. Whatever was there goes back to the main thread to be freed.
     SetSlot {
         slot: usize,
@@ -343,6 +370,7 @@ pub enum Command {
 /// Things the engine has finished with and sends back, so the main thread frees them.
 enum Garbage {
     Tracks(Vec<Track>),
+    Sequence(Vec<NoteEvent>),
     /// A processor, and the slot it came out of.
     Processor {
         slot: usize,
@@ -373,6 +401,7 @@ impl EngineHandle {
         while let Ok(old) = self.garbage.pop() {
             match old {
                 Garbage::Tracks(tracks) => drop(tracks),
+                Garbage::Sequence(sequence) => drop(sequence),
                 Garbage::Processor { slot, processor } => {
                     // Dropping a plugin processor here also stops it, on the main thread.
                     drop(processor);
@@ -402,6 +431,11 @@ pub struct Engine {
     tracks: Vec<Track>,
     /// Instruments and effects, in fixed slots that tracks refer to by number.
     slots: Slots,
+    /// The notes that play while the transport runs, sorted by tick.
+    sequence: Vec<NoteEvent>,
+    /// The notes the sequence has started and not yet ended: one bit per pitch, by slot.
+    /// Kept so they can all be released when playback stops.
+    held: [u128; MAX_SLOTS],
     garbage: rtrb::Producer<Garbage>,
     position: Arc<AtomicU64>,
 }
@@ -417,6 +451,8 @@ impl Engine {
             transport: Transport::new(sample_rate as f64),
             tracks: Vec::new(),
             slots: (0..MAX_SLOTS).map(|_| None).collect(),
+            sequence: Vec::new(),
+            held: [0; MAX_SLOTS],
             commands: command_rx,
             garbage: garbage_tx,
             position: Arc::clone(&position),
@@ -435,6 +471,7 @@ impl Engine {
                 Command::SetFrequency(frequency) => self.click.set_frequency(frequency),
                 Command::Play => self.transport.playing = true,
                 Command::Stop => {
+                    self.release_held_notes();
                     self.transport.playing = false;
                     self.transport.position = 0;
                 }
@@ -443,7 +480,15 @@ impl Engine {
                     let old = std::mem::replace(&mut self.tracks, tracks);
                     self.throw_away(Garbage::Tracks(old));
                 }
+                Command::SetSequence(sequence) => {
+                    let old = std::mem::replace(&mut self.sequence, sequence);
+                    self.throw_away(Garbage::Sequence(old));
+                    // The new sequence may never end what the old one started.
+                    self.release_held_notes();
+                }
                 Command::SetSlot { slot, processor } => {
+                    // The notes held there belong to the processor that's leaving.
+                    self.forget_held_notes(slot);
                     // Whatever was in the slot comes out. A bad slot number gives the new
                     // processor straight back, so it's still freed on the main thread.
                     let old = match self.slots.get_mut(slot) {
@@ -458,6 +503,7 @@ impl Engine {
                     }
                 }
                 Command::ClearSlot { slot } => {
+                    self.forget_held_notes(slot);
                     if let Some(old) = self.slots.get_mut(slot).and_then(Option::take) {
                         self.throw_away(Garbage::Processor {
                             slot,
@@ -520,12 +566,32 @@ impl Engine {
     /// Renders one block of at most `MAX_BLOCK` frames.
     fn process_block(&mut self, block: &mut [f32], channels: usize) {
         let frames = block.len() / channels;
-        let position = self.transport.playing.then_some(self.transport.position);
+        let start = self.transport.position;
 
-        // 1. Every track renders the whole block into its own buffers.
-        for track in &mut self.tracks {
-            track.render(frames, position, &mut self.slots);
+        // 1. Every track renders the whole block into its own buffers. Notes due inside the
+        //    block split it: everything up to a note is rendered first, so it starts on the
+        //    exact frame.
+        let mut done = 0;
+        if self.transport.playing {
+            let end = start + frames as u64;
+            let first = self
+                .sequence
+                .partition_point(|e| self.transport.frame_of(e.tick) < start);
+            for index in first..self.sequence.len() {
+                let event = self.sequence[index];
+                let at = self.transport.frame_of(event.tick);
+                if at >= end {
+                    break;
+                }
+                let at = (at - start) as usize;
+                if at > done {
+                    self.render_tracks(done..at, start);
+                    done = at;
+                }
+                self.play(event);
+            }
         }
+        self.render_tracks(done..frames, start);
 
         // 2. Mix the tracks frame by frame (the master bus), and add the metronome.
         for (i, frame) in block.chunks_mut(channels).enumerate() {
@@ -544,6 +610,67 @@ impl Engine {
                 self.transport.position += 1;
             }
             write_frame(frame, left, right);
+        }
+    }
+
+    /// Renders the frames in `range` of the block starting at timeline frame `start`, on
+    /// every track.
+    fn render_tracks(&mut self, range: Range<usize>, start: u64) {
+        let position = self.transport.playing.then_some(start + range.start as u64);
+        for track in &mut self.tracks {
+            track.render(range.clone(), position, &mut self.slots);
+        }
+    }
+
+    /// Starts or ends a note from the sequence.
+    fn play(&mut self, event: NoteEvent) {
+        let Some(Source::Slot(slot)) = self.tracks.get(event.track).map(|t| &t.source) else {
+            return;
+        };
+        let slot = *slot;
+        let (Some(held), Some(Some(processor))) =
+            (self.held.get_mut(slot), self.slots.get_mut(slot))
+        else {
+            return;
+        };
+        let Some(bit) = 1_u128.checked_shl(event.pitch.into()) else {
+            return; // not a MIDI note number
+        };
+        match event.velocity {
+            Some(velocity) => {
+                // Already sounding (overlapping notes of one pitch): restart it.
+                if *held & bit != 0 {
+                    processor.note_off(event.pitch);
+                }
+                processor.note_on(event.pitch, velocity);
+                *held |= bit;
+            }
+            None if *held & bit != 0 => {
+                processor.note_off(event.pitch);
+                *held &= !bit;
+            }
+            None => {}
+        }
+    }
+
+    /// Ends every note the sequence started.
+    fn release_held_notes(&mut self) {
+        for (slot, held) in self.held.iter_mut().enumerate() {
+            if let Some(Some(processor)) = self.slots.get_mut(slot) {
+                while *held != 0 {
+                    processor.note_off(held.trailing_zeros() as u8);
+                    *held &= *held - 1; // clear the lowest bit
+                }
+            }
+            *held = 0;
+        }
+    }
+
+    /// Drops the record of a slot's held notes, without releasing them: for a processor
+    /// that is leaving anyway.
+    fn forget_held_notes(&mut self, slot: usize) {
+        if let Some(held) = self.held.get_mut(slot) {
+            *held = 0;
         }
     }
 
@@ -678,6 +805,21 @@ mod tests {
         handle.send(Command::SetTracks(tracks(3))).unwrap();
         assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
 
+        // Swapping sequences, and playing their notes, doesn't allocate either.
+        let synth = synth_track(&mut handle, 0);
+        handle.send(Command::SetTracks(vec![synth])).unwrap();
+        let note = |tick, velocity| NoteEvent {
+            tick,
+            track: 0,
+            pitch: 60,
+            velocity,
+        };
+        let sequence = vec![note(1_000, Some(1.0)), note(1_100, None)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        for _ in 0..200 {
+            assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
+        }
+
         handle.collect_garbage(|_| {});
     }
 
@@ -805,6 +947,137 @@ mod tests {
             })
             .unwrap();
         Track::new(Source::Slot(slot))
+    }
+
+    /// What a [`Recorder`] heard: (frame, pitch, true for note on).
+    type Heard = std::sync::Arc<std::sync::Mutex<Vec<(u64, u8, bool)>>>;
+
+    /// A processor that writes down every note it gets, and on which frame.
+    struct Recorder {
+        frames: u64,
+        heard: Heard,
+    }
+
+    impl Processor for Recorder {
+        fn note_on(&mut self, note: u8, _velocity: f32) {
+            self.heard.lock().unwrap().push((self.frames, note, true));
+        }
+        fn note_off(&mut self, note: u8) {
+            self.heard.lock().unwrap().push((self.frames, note, false));
+        }
+        fn process(&mut self, left: &mut [f32], _right: &mut [f32]) {
+            self.frames += left.len() as u64;
+        }
+    }
+
+    /// An engine with one track, playing a [`Recorder`] in slot 0.
+    fn recording_engine() -> (Engine, EngineHandle, Heard) {
+        let (engine, mut handle) = Engine::new(48_000.0);
+        let heard = Heard::default();
+        let recorder = Recorder {
+            frames: 0,
+            heard: Heard::clone(&heard),
+        };
+        handle
+            .send(Command::SetSlot {
+                slot: 0,
+                processor: Box::new(recorder),
+            })
+            .unwrap();
+        handle
+            .send(Command::SetTracks(vec![Track::new(Source::Slot(0))]))
+            .unwrap();
+        (engine, handle, heard)
+    }
+
+    fn on(tick: i64, pitch: u8) -> NoteEvent {
+        NoteEvent {
+            tick,
+            track: 0,
+            pitch,
+            velocity: Some(1.0),
+        }
+    }
+
+    fn off(tick: i64, pitch: u8) -> NoteEvent {
+        NoteEvent {
+            tick,
+            track: 0,
+            pitch,
+            velocity: None,
+        }
+    }
+
+    #[test]
+    fn sequenced_notes_start_and_end_on_the_exact_frame() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        // At 120 BPM and 48 kHz a beat is 24,000 frames. Neither time is on a block edge.
+        let sequence = vec![on(TICKS_PER_BEAT, 60), off(TICKS_PER_BEAT * 3 / 2, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(48_000, 2);
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [(24_000, 60, true), (36_000, 60, false)]
+        );
+    }
+
+    #[test]
+    fn nothing_plays_while_stopped() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        handle.send(Command::SetSequence(vec![on(0, 60)])).unwrap();
+
+        engine.render(4_800, 2);
+
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stopping_releases_the_notes_that_are_sounding() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        let sequence = vec![on(0, 60), on(0, 64), off(TICKS_PER_BEAT * 8, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle.send(Command::Play).unwrap();
+        engine.render(1_024, 2);
+
+        handle.send(Command::Stop).unwrap();
+        engine.render(512, 2);
+
+        let heard = heard.lock().unwrap();
+        assert!(heard.contains(&(1_024, 60, false)), "{heard:?}");
+        assert!(heard.contains(&(1_024, 64, false)), "{heard:?}");
+    }
+
+    #[test]
+    fn a_new_sequence_releases_the_old_ones_notes() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        let sequence = vec![on(0, 60), off(TICKS_PER_BEAT * 8, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle.send(Command::Play).unwrap();
+        engine.render(1_024, 2);
+
+        handle.send(Command::SetSequence(Vec::new())).unwrap();
+        engine.render(512, 2);
+
+        assert_eq!(*heard.lock().unwrap(), [(0, 60, true), (1_024, 60, false)]);
+    }
+
+    #[test]
+    fn a_repeated_note_ends_before_it_starts_again() {
+        let (mut engine, mut handle, heard) = recording_engine();
+        let beat = TICKS_PER_BEAT;
+        let sequence = vec![on(0, 60), off(beat, 60), on(beat, 60), off(2 * beat, 60)];
+        handle.send(Command::SetSequence(sequence)).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(60_000, 2);
+
+        let heard = heard.lock().unwrap();
+        let ons = heard.iter().filter(|(_, _, on)| *on).count();
+        assert_eq!(ons, 2);
+        assert_eq!(heard[1..3], [(24_000, 60, false), (24_000, 60, true)]);
     }
 
     #[test]
