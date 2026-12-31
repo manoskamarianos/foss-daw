@@ -1,34 +1,46 @@
-use super::{drag_value, fraction};
+use super::drag_value;
+use crate::level::{gain_to_position, position_to_gain};
 use crate::{Theme, anim};
 use egui::{Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use std::ops::RangeInclusive;
 
-/// A vertical fader, like a mixer channel's volume. Drag to move, Shift for fine control,
-/// double-click to reset to `default`.
-pub fn fader(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, default: f32) -> Response {
+/// A vertical volume fader, like a mixer channel's. `gain` is linear (1.0 is 0 dB), shown
+/// on the console scale from [`crate::level`]: up to +6 dB, 0 dB about ¾ of the way up.
+/// Drag to move, Shift for fine control, double-click to go back to 0 dB.
+pub fn fader(ui: &mut Ui, gain: &mut f32) -> Response {
     let theme = Theme::get(ui.ctx());
     let (colors, sizes) = (&theme.colors, &theme.sizes);
     let size = vec2(sizes.fader_width, sizes.fader_height);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+
+    // Dragging moves along the scale, not the gain, so every part of it feels the same.
+    let mut position = gain_to_position(*gain);
     drag_value(
         ui,
         &mut response,
-        value,
-        &range,
-        default,
+        &mut position,
+        &(0.0..=1.0),
+        gain_to_position(1.0),
         sizes.fader_height,
     );
+    if response.changed() {
+        *gain = position_to_gain(position);
+    }
 
     if ui.is_rect_visible(rect) {
         let hover = anim::fade(ui, response.id.with("hover"), response.hovered());
         let painter = ui.painter();
-        let level_y = rect.bottom() - rect.height() * fraction(*value, &range);
+        let y_of = |position: f32| rect.bottom() - rect.height() * position;
+        let level_y = y_of(position);
 
         // A narrow groove, filled with the accent color up to the value.
         let groove = Rect::from_center_size(rect.center(), vec2(4.0, rect.height()));
         painter.rect_filled(groove, 2.0, colors.border);
         let filled = Rect::from_min_max(pos2(groove.left(), level_y), groove.max);
         painter.rect_filled(filled, 2.0, colors.accent);
+
+        // A tick at 0 dB, the spot you come back to.
+        let zero = y_of(gain_to_position(1.0));
+        painter.hline(rect.x_range(), zero, Stroke::new(1.0, colors.text_dim));
 
         // The handle you grab.
         let handle =
@@ -39,35 +51,6 @@ pub fn fader(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, default: 
             anim::mix(colors.surface_hover, colors.text_dim, hover),
             Stroke::new(1.0, colors.border),
             StrokeKind::Inside,
-        );
-    }
-    response
-}
-
-/// A vertical level meter. `level` goes from 0 (silent) to 1 (full scale); above 1 is
-/// clipping, shown in the theme's "high" color.
-pub fn meter(ui: &mut Ui, level: f32) -> Response {
-    let theme = Theme::get(ui.ctx());
-    let (colors, sizes) = (&theme.colors, &theme.sizes);
-    let size = vec2(sizes.meter_width, sizes.fader_height);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect_filled(rect, 2.0, colors.surface);
-        let shown = level.clamp(0.0, 1.0);
-        let color = if level >= 1.0 {
-            colors.meter_high
-        } else if level >= 0.7 {
-            colors.meter_mid
-        } else {
-            colors.meter_low
-        };
-        let top = rect.bottom() - rect.height() * shown;
-        painter.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), top), rect.max),
-            2.0,
-            color,
         );
     }
     response

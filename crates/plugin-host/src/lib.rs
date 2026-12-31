@@ -20,6 +20,35 @@ pub struct PluginInfo {
     /// Identifies the plugin inside its file. Pass it to [`load_plugin`].
     pub id: String,
     pub name: String,
+    pub kind: PluginKind,
+}
+
+/// What a plugin is for, as it says itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginKind {
+    /// Makes sound from notes: goes on an instrument track.
+    Instrument,
+    /// Changes sound: goes in an insert.
+    Effect,
+    /// It doesn't say, or it's something else (a MIDI effect, say). Allowed anywhere.
+    Unknown,
+}
+
+impl PluginKind {
+    /// Reads a plugin's tags: CLAP's features (`"instrument"`, `"audio-effect"`) or the
+    /// parts of VST3's sub-categories (`"Instrument"`, `"Fx"`). Instrument wins, since some
+    /// instruments also tag themselves as effects.
+    fn from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut kind = Self::Unknown;
+        for tag in tags {
+            match tag.trim().to_ascii_lowercase().as_str() {
+                "instrument" => return Self::Instrument,
+                "audio-effect" | "analyzer" | "fx" => kind = Self::Effect,
+                _ => {}
+            }
+        }
+        kind
+    }
 }
 
 /// The plugin formats we can host.
@@ -164,5 +193,17 @@ mod tests {
         assert_eq!(Format::of("/a/Surge XT.vst3"), Some(Format::Vst3));
         assert_eq!(Format::of("/a/Thing.VST3"), Some(Format::Vst3));
         assert_eq!(Format::of("/a/song.wav"), None);
+    }
+
+    #[test]
+    fn plugin_kinds_come_from_their_tags() {
+        let kind = |tags: &[&str]| PluginKind::from_tags(tags.iter().copied());
+        assert_eq!(kind(&["instrument", "synthesizer"]), PluginKind::Instrument);
+        assert_eq!(kind(&["audio-effect", "reverb"]), PluginKind::Effect);
+        assert_eq!(kind(&["Fx", "Delay"]), PluginKind::Effect);
+        assert_eq!(kind(&["Instrument", "Synth"]), PluginKind::Instrument);
+        assert_eq!(kind(&["Fx", "Instrument"]), PluginKind::Instrument);
+        assert_eq!(kind(&["note-effect"]), PluginKind::Unknown);
+        assert_eq!(kind(&[]), PluginKind::Unknown);
     }
 }

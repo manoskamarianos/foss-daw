@@ -7,13 +7,15 @@
 mod button;
 mod field;
 mod knob;
+mod meter;
 mod slider;
 mod text;
 
 pub use button::{button, toggle};
 pub use field::{number_field, text_field};
 pub use knob::knob;
-pub use slider::{fader, meter};
+pub use meter::{MeterState, meter, peak_number};
+pub use slider::fader;
 pub use text::{dim_label, error_text, heading, label, name_label, value_label, warning_text};
 
 use egui::{Response, Ui};

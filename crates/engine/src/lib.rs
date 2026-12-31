@@ -1,7 +1,12 @@
+mod meter;
+
 use std::f32::consts::{FRAC_PI_4, TAU};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use meter::{Level, Levels, MAX_METERED_TRACKS};
+use meter::{Meter, Sums};
 
 /// Represents a Sine wave
 ///
@@ -133,6 +138,44 @@ impl Processor for Synth {
     }
 }
 
+/// A built-in effect that changes the volume. The simplest insert there is: handy for
+/// trying effects without a plugin, and for tests.
+pub struct Utility {
+    gain: f32,
+}
+
+impl Utility {
+    /// `gain` is linear: 0.5 is about −6 dB.
+    pub fn new(gain: f32) -> Self {
+        Self { gain }
+    }
+}
+
+impl Processor for Utility {
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for sample in left.iter_mut().chain(right.iter_mut()) {
+            *sample *= self.gain;
+        }
+    }
+}
+
+/// One effect in a chain: the processor in `slot`, run on the audio in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Insert {
+    pub slot: usize,
+    /// Skipped: the sound passes through untouched, and the processor isn't run.
+    pub bypassed: bool,
+}
+
+/// Runs a chain of effects, in order, on audio in place. Empty slots are skipped.
+fn run_chain(inserts: &[Insert], slots: &mut Slots, left: &mut [f32], right: &mut [f32]) {
+    for insert in inserts.iter().filter(|i| !i.bypassed) {
+        if let Some(Some(processor)) = slots.get_mut(insert.slot) {
+            processor.process(left, right);
+        }
+    }
+}
+
 /// The most frames the engine processes in one go. Bigger buffers from the
 /// sound card are split into blocks of this size.
 pub const MAX_BLOCK: usize = 512;
@@ -156,7 +199,10 @@ pub trait Processor: Send {
 
 /// How many processors (instruments and effects) the engine can hold. The slots are
 /// allocated once, when the engine is created, so filling them never allocates.
-pub const MAX_SLOTS: usize = 64;
+pub const MAX_SLOTS: usize = 256;
+
+/// How many commands (and pieces of garbage) can wait in each queue.
+const QUEUE_SIZE: usize = 4 * MAX_SLOTS;
 
 /// The engine's processor slots. `None` means the slot is empty.
 type Slots = Vec<Option<Box<dyn Processor>>>;
@@ -254,6 +300,10 @@ pub struct Track {
     source: Source,
     gain: f32,
     pan: f32,
+    /// Silenced: it still runs (an instrument keeps its notes going), but nothing comes out.
+    muted: bool,
+    /// Effects run on the track's sound, in order, before the fader.
+    inserts: Vec<Insert>,
     /// This track's audio for the current block. Allocated once, in `new`.
     left: Vec<f32>,
     right: Vec<f32>,
@@ -265,6 +315,8 @@ impl Track {
             source,
             gain: 0.2,
             pan: 0.0,
+            muted: false,
+            inserts: Vec::new(),
             left: vec![0.0; MAX_BLOCK],
             right: vec![0.0; MAX_BLOCK],
         }
@@ -273,6 +325,18 @@ impl Track {
     /// Sets the pan when building a track.
     pub fn with_pan(mut self, pan: f32) -> Self {
         self.pan = pan;
+        self
+    }
+
+    /// Sets whether it's muted when building a track.
+    /// Sets the track's effects when building it.
+    pub fn with_inserts(mut self, inserts: Vec<Insert>) -> Self {
+        self.inserts = inserts;
+        self
+    }
+
+    pub fn with_mute(mut self, muted: bool) -> Self {
+        self.muted = muted;
         self
     }
 
@@ -318,8 +382,12 @@ impl Track {
             }
         }
 
+        // Effects run even when stopped, so a reverb's tail rings out.
+        run_chain(&self.inserts, slots, left, right);
+
         let angle = (self.pan + 1.0) * FRAC_PI_4;
-        let (left_gain, right_gain) = (self.gain * angle.cos(), self.gain * angle.sin());
+        let gain = if self.muted { 0.0 } else { self.gain };
+        let (left_gain, right_gain) = (gain * angle.cos(), gain * angle.sin());
         for sample in left.iter_mut() {
             *sample *= left_gain;
         }
@@ -356,6 +424,15 @@ pub enum Command {
         track: usize,
         pan: f32,
     },
+    /// The master fader: scales everything that goes to the speakers (1.0 is 0 dB).
+    SetMasterGain(f32),
+    /// Replaces the master's effects, which run on the mix before the master fader.
+    /// The old list goes back to the main thread to be freed.
+    SetMasterInserts(Vec<Insert>),
+    SetMute {
+        track: usize,
+        muted: bool,
+    },
     NoteOn {
         track: usize,
         note: u8,
@@ -371,6 +448,7 @@ pub enum Command {
 enum Garbage {
     Tracks(Vec<Track>),
     Sequence(Vec<NoteEvent>),
+    Inserts(Vec<Insert>),
     /// A processor, and the slot it came out of.
     Processor {
         slot: usize,
@@ -383,6 +461,7 @@ pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
     garbage: rtrb::Consumer<Garbage>,
     position: Arc<AtomicU64>,
+    levels: Arc<Levels>,
 }
 
 impl EngineHandle {
@@ -402,6 +481,7 @@ impl EngineHandle {
             match old {
                 Garbage::Tracks(tracks) => drop(tracks),
                 Garbage::Sequence(sequence) => drop(sequence),
+                Garbage::Inserts(inserts) => drop(inserts),
                 Garbage::Processor { slot, processor } => {
                     // Dropping a plugin processor here also stops it, on the main thread.
                     drop(processor);
@@ -414,6 +494,11 @@ impl EngineHandle {
     /// The lates playhead position the engine reported, in frames.
     pub fn position(&self) -> u64 {
         self.position.load(Ordering::Relaxed)
+    }
+
+    /// How loud each track and the master are right now, for the meters.
+    pub fn levels(&self) -> &Levels {
+        &self.levels
     }
 }
 
@@ -438,13 +523,26 @@ pub struct Engine {
     held: [u128; MAX_SLOTS],
     garbage: rtrb::Producer<Garbage>,
     position: Arc<AtomicU64>,
+    /// Where the meters report, shared with the handle.
+    levels: Arc<Levels>,
+    /// The meters' running averages, by track. Kept here, not in the tracks, so they
+    /// carry on smoothly when the track list is rebuilt.
+    meters: [Meter; MAX_METERED_TRACKS],
+    master_meter: Meter,
+    master_gain: f32,
+    master_inserts: Vec<Insert>,
+    /// The mix of all tracks for the current block. Allocated once, in `new`.
+    master_left: Vec<f32>,
+    master_right: Vec<f32>,
 }
 
 impl Engine {
     pub fn new(sample_rate: f32) -> (Self, EngineHandle) {
-        let (command_tx, command_rx) = rtrb::RingBuffer::new(64);
-        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(64);
+        // Room for a whole project load at once: a command per slot, and a few more.
+        let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_SIZE);
+        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_SIZE);
         let position = Arc::new(AtomicU64::new(0));
+        let levels = Arc::new(Levels::new());
 
         let engine = Self {
             click: Sine::new(540.0, sample_rate),
@@ -456,11 +554,19 @@ impl Engine {
             commands: command_rx,
             garbage: garbage_tx,
             position: Arc::clone(&position),
+            levels: Arc::clone(&levels),
+            meters: [Meter::default(); MAX_METERED_TRACKS],
+            master_meter: Meter::default(),
+            master_gain: 1.0,
+            master_inserts: Vec::new(),
+            master_left: vec![0.0; MAX_BLOCK],
+            master_right: vec![0.0; MAX_BLOCK],
         };
         let handle = EngineHandle {
             commands: command_tx,
             garbage: garbage_rx,
             position: Arc::clone(&position),
+            levels,
         };
         (engine, handle)
     }
@@ -478,6 +584,14 @@ impl Engine {
                 Command::SetTempo(bpm) => self.transport.tempo = bpm,
                 Command::SetTracks(tracks) => {
                     let old = std::mem::replace(&mut self.tracks, tracks);
+                    // Tracks that are gone stop showing a level.
+                    for index in self.tracks.len()..old.len() {
+                        if let (Some(meter), Some(level)) =
+                            (self.meters.get_mut(index), self.levels.track(index))
+                        {
+                            meter.reset(level);
+                        }
+                    }
                     self.throw_away(Garbage::Tracks(old));
                 }
                 Command::SetSequence(sequence) => {
@@ -514,6 +628,16 @@ impl Engine {
                 Command::SetGain { track, gain } => {
                     if let Some(t) = self.tracks.get_mut(track) {
                         t.gain = gain;
+                    }
+                }
+                Command::SetMasterGain(gain) => self.master_gain = gain,
+                Command::SetMasterInserts(inserts) => {
+                    let old = std::mem::replace(&mut self.master_inserts, inserts);
+                    self.throw_away(Garbage::Inserts(old));
+                }
+                Command::SetMute { track, muted } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.muted = muted;
                     }
                 }
                 Command::SetPan { track, pan } => {
@@ -592,14 +716,46 @@ impl Engine {
             }
         }
         self.render_tracks(done..frames, start);
-
-        // 2. Mix the tracks frame by frame (the master bus), and add the metronome.
-        for (i, frame) in block.chunks_mut(channels).enumerate() {
-            let (mut left, mut right) = (0.0, 0.0);
-            for track in &self.tracks {
-                left += track.left[i];
-                right += track.right[i];
+        let sample_rate = self.transport.sample_rate as f32;
+        for (index, track) in self.tracks.iter().enumerate() {
+            if let (Some(meter), Some(level)) =
+                (self.meters.get_mut(index), self.levels.track(index))
+            {
+                meter.measure(
+                    &track.left[..frames],
+                    &track.right[..frames],
+                    sample_rate,
+                    level,
+                );
             }
+        }
+
+        // 2. Mix the tracks into the master bus, and run the master's effects on it.
+        let (master_left, master_right) = (
+            &mut self.master_left[..frames],
+            &mut self.master_right[..frames],
+        );
+        master_left.fill(0.0);
+        master_right.fill(0.0);
+        for track in &self.tracks {
+            for i in 0..frames {
+                master_left[i] += track.left[i];
+                master_right[i] += track.right[i];
+            }
+        }
+        run_chain(
+            &self.master_inserts,
+            &mut self.slots,
+            master_left,
+            master_right,
+        );
+
+        // 3. The master fader, then the metronome (which stays out of the effects), frame by
+        //    frame into the sound card's buffer.
+        let mut master = Sums::default();
+        for (i, frame) in block.chunks_mut(channels).enumerate() {
+            let mut left = self.master_left[i] * self.master_gain;
+            let mut right = self.master_right[i] * self.master_gain;
 
             if self.transport.playing {
                 if self.transport.is_on_beat() {
@@ -609,8 +765,11 @@ impl Engine {
                 }
                 self.transport.position += 1;
             }
+            master.add(left, right);
             write_frame(frame, left, right);
         }
+        self.master_meter
+            .report(&master, sample_rate, self.levels.master());
     }
 
     /// Renders the frames in `range` of the block starting at timeline frame `start`, on
@@ -800,6 +959,12 @@ mod tests {
                 gain: 0.5,
             })
             .unwrap();
+        handle
+            .send(Command::SetMute {
+                track: 1,
+                muted: true,
+            })
+            .unwrap();
         assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
 
         handle.send(Command::SetTracks(tracks(3))).unwrap();
@@ -807,7 +972,18 @@ mod tests {
 
         // Swapping sequences, and playing their notes, doesn't allocate either.
         let synth = synth_track(&mut handle, 0);
+        // With effects on the track and on the master, one of them bypassed.
+        put(&mut handle, 1, Utility::new(0.5));
+        put(&mut handle, 2, Utility::new(0.5));
+        let bypassed = Insert {
+            slot: 1,
+            bypassed: true,
+        };
+        let synth = synth.with_inserts(vec![insert(1), bypassed]);
         handle.send(Command::SetTracks(vec![synth])).unwrap();
+        handle
+            .send(Command::SetMasterInserts(vec![insert(2)]))
+            .unwrap();
         let note = |tick, velocity| NoteEvent {
             tick,
             track: 0,
@@ -855,6 +1031,199 @@ mod tests {
         // A center pan gives each side cos(45°) ≈ 0.707, times the 0.5 gain.
         let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
         assert!((audio[4_000 * 2] - expected).abs() < 1e-6);
+    }
+
+    /// A track of constant 1.0 samples, long enough for any test.
+    fn loud_clip() -> Track {
+        let samples: Arc<[f32]> = vec![1.0; 200_000 * 2].into();
+        Track::new(Source::Clip(Clip::new(samples, 0)))
+    }
+
+    #[test]
+    fn a_muted_track_is_silent_and_can_be_unmuted() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle.send(Command::SetTracks(vec![loud_clip()])).unwrap();
+        handle.send(Command::Play).unwrap();
+        handle
+            .send(Command::SetMute {
+                track: 0,
+                muted: true,
+            })
+            .unwrap();
+
+        // Check after the metronome beep (frames 0–2,400).
+        let audio = engine.render(4_096, 2);
+        assert_eq!(audio[4_000 * 2], 0.0, "muted, yet it plays");
+
+        handle
+            .send(Command::SetMute {
+                track: 0,
+                muted: false,
+            })
+            .unwrap();
+        let audio = engine.render(512, 2);
+        assert!(audio[0] > 0.0, "unmuted, yet it's silent");
+    }
+
+    #[test]
+    fn meters_report_each_track_and_the_master() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let quiet = loud_clip().with_gain(0.5);
+        handle
+            .send(Command::SetTracks(vec![quiet, loud_clip().with_gain(1.0)]))
+            .unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(144_000, 2); // 3 seconds: the averages settle
+        let levels = handle.levels();
+
+        // A centre pan gives each side cos(45°) ≈ 0.707 of the gain.
+        let side = std::f32::consts::FRAC_1_SQRT_2;
+        let rms = |level: &Level| level.rms();
+        assert!((rms(levels.track(0).unwrap()) - 0.5 * side).abs() < 1e-3);
+        assert!((rms(levels.track(1).unwrap()) - side).abs() < 1e-3);
+        assert!((rms(levels.master()) - 1.5 * side).abs() < 1e-2);
+        assert!(levels.track(0).unwrap().take_peak() > 0.0);
+        assert_eq!(rms(levels.track(2).unwrap()), 0.0, "no such track");
+    }
+
+    #[test]
+    fn the_master_gain_scales_the_output_and_its_meter() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let clip = loud_clip().with_gain(1.0);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::SetMasterGain(0.5)).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let audio = engine.render(144_000, 2);
+
+        let side = std::f32::consts::FRAC_1_SQRT_2;
+        // Long after the first beep, between two beeps.
+        assert!((audio[30_000 * 2] - 0.5 * side).abs() < 1e-6);
+        assert!(
+            (handle.levels().track(0).unwrap().rms() - side).abs() < 1e-3,
+            "the track meter is before the master fader"
+        );
+    }
+
+    /// An effect that adds a fixed amount to every sample, so the order of a chain shows.
+    struct Offset(f32);
+
+    impl Processor for Offset {
+        fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+            for sample in left.iter_mut().chain(right.iter_mut()) {
+                *sample += self.0;
+            }
+        }
+    }
+
+    fn put(handle: &mut EngineHandle, slot: usize, processor: impl Processor + 'static) {
+        handle
+            .send(Command::SetSlot {
+                slot,
+                processor: Box::new(processor),
+            })
+            .unwrap();
+    }
+
+    fn insert(slot: usize) -> Insert {
+        Insert {
+            slot,
+            bypassed: false,
+        }
+    }
+
+    /// The left channel at frame 30,000: well after the first beep, before the next.
+    fn left_after_the_beep(engine: &mut Engine) -> f32 {
+        engine.render(30_001, 2)[30_000 * 2]
+    }
+
+    #[test]
+    fn inserts_run_in_order_before_the_fader() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Offset(1.0));
+        put(&mut handle, 1, Utility::new(0.5));
+        let clip = loud_clip()
+            .with_gain(1.0)
+            .with_inserts(vec![insert(0), insert(1)]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        // (1 + 1) × 0.5, then the centre pan's cos(45°). The other order would give 1.5.
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bypassed_insert_lets_the_sound_through() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Utility::new(0.0));
+        let bypassed = Insert {
+            slot: 0,
+            bypassed: true,
+        };
+        let clip = loud_clip().with_gain(1.0).with_inserts(vec![bypassed]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn master_inserts_run_on_the_whole_mix() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Utility::new(0.5));
+        let tracks = vec![loud_clip().with_gain(1.0), loud_clip().with_gain(1.0)];
+        handle.send(Command::SetTracks(tracks)).unwrap();
+        handle
+            .send(Command::SetMasterInserts(vec![insert(0)]))
+            .unwrap();
+        handle.send(Command::Play).unwrap();
+
+        // Two tracks of cos(45°) each, halved.
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_insert_in_an_empty_slot_is_skipped() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let clip = loud_clip().with_gain(1.0).with_inserts(vec![insert(5)]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_muted_track_reads_silent() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let muted = loud_clip().with_mute(true);
+        handle.send(Command::SetTracks(vec![muted])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        engine.render(4_800, 2);
+
+        assert_eq!(handle.levels().track(0).unwrap().rms(), 0.0);
+    }
+
+    #[test]
+    fn a_removed_tracks_meter_goes_back_to_zero() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle
+            .send(Command::SetTracks(vec![loud_clip(), loud_clip()]))
+            .unwrap();
+        handle.send(Command::Play).unwrap();
+        engine.render(4_800, 2);
+
+        handle.send(Command::SetTracks(vec![loud_clip()])).unwrap();
+        engine.render(512, 2);
+
+        let gone = handle.levels().track(1).unwrap();
+        assert_eq!((gone.rms(), gone.take_peak()), (0.0, 0.0));
+        assert!(handle.levels().track(0).unwrap().rms() > 0.0);
     }
 
     #[test]

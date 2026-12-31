@@ -119,7 +119,6 @@ impl DawApp {
         self.lane(ui, index, lane);
 
         let track = &self.project.tracks()[index];
-        let (mut gain, mut pan) = (track.gain, track.pan);
         let name = format!("{}. {}", index + 1, track.name);
         let mut remove = false;
 
@@ -129,17 +128,9 @@ impl DawApp {
         ui.scope_builder(inside, |ui| {
             w::name_label(ui, &name, 100.0).on_hover_text(&name);
 
-            let gain_knob = w::knob(ui, &mut gain, 0.0..=1.0, 0.5)
-                .on_hover_text(format!("Gain {:.0}%", gain * 100.0));
-            if gain_knob.changed() {
-                let command = self.project.set_gain(index, gain);
-                self.send(command);
-            }
-            let pan_knob = w::knob(ui, &mut pan, -1.0..=1.0, 0.0).on_hover_text(pan_text(pan));
-            if pan_knob.changed() {
-                let command = self.project.set_pan(index, pan);
-                self.send(command);
-            }
+            self.mute_solo_buttons(ui, index);
+            self.volume_knob(ui, index);
+            self.pan_knob(ui, index);
             if self.project.has_editor(index) {
                 let mut open = self.project.is_editor_open(index);
                 if w::toggle(ui, &mut open, "Editor").changed() {
@@ -152,18 +143,6 @@ impl DawApp {
             });
         });
         remove
-    }
-}
-
-/// A pan position as text: "Center", "30% L" or "30% R".
-fn pan_text(pan: f32) -> String {
-    let percent = (pan.abs() * 100.0).round();
-    if percent == 0.0 {
-        "Pan: Center".to_string()
-    } else if pan < 0.0 {
-        format!("Pan: {percent:.0}% L")
-    } else {
-        format!("Pan: {percent:.0}% R")
     }
 }
 
