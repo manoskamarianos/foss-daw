@@ -84,6 +84,8 @@ struct DawApp {
     error: Option<String>,
     /// Warnings from the last save or load, e.g. a plugin that lost its settings.
     warnings: Vec<String>,
+    /// Whether the window title shows unsaved changes, so it's only changed when needed.
+    title_unsaved: bool,
 }
 
 impl DawApp {
@@ -145,6 +147,61 @@ impl DawApp {
             }
             None => {}
         }
+    }
+
+    /// Ends an edit once it's really finished: the mouse is let go and nothing is being
+    /// typed. So a whole drag, or a whole typed value, is one undo step.
+    fn finish_edit(&mut self, ui: &egui::Ui) {
+        let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
+        if !busy {
+            self.project.commit();
+        }
+        let unsaved = self.project.has_unsaved_changes();
+        if unsaved != self.title_unsaved {
+            self.title_unsaved = unsaved;
+            let title = if unsaved { "foss-daw •" } else { "foss-daw" };
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
+        }
+    }
+
+    /// Ctrl+Z undoes; Ctrl+Shift+Z or Ctrl+Y redoes. Not while typing: text fields have
+    /// their own undo.
+    fn undo_keys(&mut self, ui: &egui::Ui) {
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let (undo, redo) = ui.input_mut(|i| {
+            // Shift first: Ctrl+Shift+Z would otherwise count as Ctrl+Z.
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y);
+            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
+            (undo, redo)
+        });
+        if undo {
+            self.undo();
+        } else if redo {
+            self.redo();
+        }
+    }
+
+    pub(super) fn undo(&mut self) {
+        let (commands, warnings) = self.project.undo();
+        self.after_history(commands, warnings);
+    }
+
+    pub(super) fn redo(&mut self) {
+        let (commands, warnings) = self.project.redo();
+        self.after_history(commands, warnings);
+    }
+
+    /// Sends an undo's or redo's commands. A region drag in progress is dropped: what it
+    /// was dragging may be gone.
+    fn after_history(&mut self, commands: Vec<Command>, warnings: Vec<String>) {
+        self.drag = None;
+        self.warnings = warnings;
+        self.apply(Ok(commands));
     }
 
     /// Where playback is, in beats from the start.
@@ -225,6 +282,7 @@ impl eframe::App for DawApp {
         self.update_meters(now);
 
         self.space_key(ui);
+        self.undo_keys(ui);
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
@@ -259,6 +317,7 @@ impl eframe::App for DawApp {
             .show(ui, |ui| self.arrange(ui));
         self.keyboard(ui);
         self.send_sequence();
+        self.finish_edit(ui);
 
         let meters_moving = self.bottom == Some(Bottom::Mixer) && self.meters_active();
         if self.playing || meters_moving {
@@ -308,6 +367,7 @@ pub fn run(
         project_path: "project.fdaw".to_string(),
         error: None,
         warnings: Vec::new(),
+        title_unsaved: false,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

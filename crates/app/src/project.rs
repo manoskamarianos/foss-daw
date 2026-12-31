@@ -2,6 +2,7 @@
 //! The engine only ever gets compiled copies of it.
 
 mod file;
+mod history;
 mod inserts;
 mod notes;
 mod playback;
@@ -17,6 +18,7 @@ pub use notes::{MidiContent, NoteId};
 pub use regions::{ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
 
 /// What a track plays, as the app remembers it.
+#[derive(Clone)]
 pub enum SourceSettings {
     Sine {
         frequency: f32,
@@ -40,6 +42,42 @@ pub enum SourceSettings {
     },
 }
 
+/// Compared for undo. Audio is compared by which buffer it is, not sample by sample: it's
+/// never edited in place, so the same buffer means the same audio.
+impl PartialEq for SourceSettings {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sine { frequency: a }, Self::Sine { frequency: b }) => a == b,
+            (
+                Self::Clip {
+                    path: a,
+                    samples: sa,
+                    start: ta,
+                },
+                Self::Clip {
+                    path: b,
+                    samples: sb,
+                    start: tb,
+                },
+            ) => a == b && Arc::ptr_eq(sa, sb) && ta == tb,
+            (Self::Synth { slot: a }, Self::Synth { slot: b }) => a == b,
+            (
+                Self::Plugin {
+                    slot: a,
+                    path: pa,
+                    id: ia,
+                },
+                Self::Plugin {
+                    slot: b,
+                    path: pb,
+                    id: ib,
+                },
+            ) => a == b && pa == pb && ia == ib,
+            _ => false,
+        }
+    }
+}
+
 impl SourceSettings {
     /// The engine slot this source's processor lives in, if it has one.
     fn slot(&self) -> Option<usize> {
@@ -51,6 +89,7 @@ impl SourceSettings {
 }
 
 /// The app's own copy of each track.
+#[derive(Clone, PartialEq)]
 pub struct TrackSettings {
     pub name: String,
     pub source: SourceSettings,
@@ -88,13 +127,19 @@ pub struct Project {
     plugins: Vec<(usize, PluginHandle)>,
     /// What each region plays, by content ID.
     contents: HashMap<ContentId, MidiContent>,
-    /// The last ID handed out to a region or a content.
+    /// The last ID handed out to a region, a content, a note or a processor.
     next_id: u64,
+    /// Which processor is in each slot, by a key that stays the same while it lives. Undo
+    /// uses it to tell whether an instrument or effect is still running.
+    keys: HashMap<usize, u64>,
+    /// The settings of plugins that were taken out, by key, in case an undo brings them back.
+    stash: HashMap<u64, Vec<u8>>,
+    history: history::History,
 }
 
 impl Project {
     pub fn new(sample_rate: f32) -> Self {
-        Self {
+        let mut project = Self {
             sample_rate,
             tempo: 120.0,
             master_gain: 1.0,
@@ -108,7 +153,12 @@ impl Project {
             plugins: Vec::new(),
             contents: HashMap::new(),
             next_id: 0,
-        }
+            keys: HashMap::new(),
+            stash: HashMap::new(),
+            history: history::History::new(Default::default()),
+        };
+        project.reset_history();
+        project
     }
 
     pub fn tempo(&self) -> f64 {
@@ -295,12 +345,9 @@ impl Project {
         }
         let removed = self.tracks.remove(index);
         self.forget_regions(&removed.regions);
-        clear_slots.extend(
-            removed
-                .source
-                .slot()
-                .map(|slot| Command::ClearSlot { slot }),
-        );
+        if let Some(slot) = removed.source.slot() {
+            clear_slots.push(self.retire_slot(slot));
+        }
         clear_slots
     }
 
@@ -425,15 +472,18 @@ impl Project {
     }
 
     /// Reserves a free engine slot, reusing freed ones first.
+    /// Every processor put into it gets a new key (see `keys`).
     fn take_slot(&mut self) -> Result<usize, String> {
-        if let Some(slot) = self.free_slots.pop() {
-            return Ok(slot);
-        }
-        if self.next_slot >= MAX_SLOTS {
+        let slot = if let Some(slot) = self.free_slots.pop() {
+            slot
+        } else if self.next_slot < MAX_SLOTS {
+            self.next_slot += 1;
+            self.next_slot - 1
+        } else {
             return Err(format!("no free slots: the limit is {MAX_SLOTS}"));
-        }
-        let slot = self.next_slot;
-        self.next_slot += 1;
+        };
+        let key = self.new_id();
+        self.keys.insert(slot, key);
         Ok(slot)
     }
 

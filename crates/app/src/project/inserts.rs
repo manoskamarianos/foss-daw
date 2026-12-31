@@ -15,6 +15,7 @@ pub enum Chain {
 }
 
 /// One effect, as the app remembers it.
+#[derive(Clone, PartialEq)]
 pub struct InsertSettings {
     pub name: String,
     /// The engine slot its processor lives in.
@@ -23,6 +24,7 @@ pub struct InsertSettings {
     pub effect: EffectSettings,
 }
 
+#[derive(Clone, PartialEq)]
 pub enum EffectSettings {
     /// The built-in volume effect.
     Utility { gain: f32 },
@@ -134,7 +136,8 @@ impl Project {
             plugin.close_editor();
         }
         self.chain_mut(chain).remove(index);
-        vec![self.chain_command(chain), Command::ClearSlot { slot }]
+        let clear = self.retire_slot(slot);
+        vec![self.chain_command(chain), clear]
     }
 
     pub fn set_insert_bypass(&mut self, chain: Chain, index: usize, bypassed: bool) -> Command {
@@ -187,7 +190,7 @@ impl Project {
         self.chain_mut(chain).clear();
         slots
             .into_iter()
-            .map(|slot| Command::ClearSlot { slot })
+            .map(|slot| self.retire_slot(slot))
             .collect()
     }
 
