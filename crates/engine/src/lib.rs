@@ -201,6 +201,9 @@ pub trait Processor: Send {
 /// allocated once, when the engine is created, so filling them never allocates.
 pub const MAX_SLOTS: usize = 256;
 
+/// How many commands (and pieces of garbage) can wait in each queue.
+const QUEUE_SIZE: usize = 4 * MAX_SLOTS;
+
 /// The engine's processor slots. `None` means the slot is empty.
 type Slots = Vec<Option<Box<dyn Processor>>>;
 
@@ -535,8 +538,9 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(sample_rate: f32) -> (Self, EngineHandle) {
-        let (command_tx, command_rx) = rtrb::RingBuffer::new(64);
-        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(64);
+        // Room for a whole project load at once: a command per slot, and a few more.
+        let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_SIZE);
+        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_SIZE);
         let position = Arc::new(AtomicU64::new(0));
         let levels = Arc::new(Levels::new());
 

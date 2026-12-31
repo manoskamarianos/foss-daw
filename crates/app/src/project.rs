@@ -2,6 +2,7 @@
 //! The engine only ever gets compiled copies of it.
 
 mod file;
+mod inserts;
 mod notes;
 mod playback;
 mod regions;
@@ -11,6 +12,7 @@ use foss_daw_plugin_host::PluginHandle;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use inserts::{Chain, EffectSettings, InsertSettings};
 pub use notes::{MidiContent, NoteId};
 pub use regions::{ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
 
@@ -58,6 +60,8 @@ pub struct TrackSettings {
     pub muted: bool,
     /// Soloed: while any track is, only soloed tracks are heard.
     pub soloed: bool,
+    /// Effects on the track's sound, in order, before the fader.
+    pub inserts: Vec<InsertSettings>,
     /// The regions on this track's timeline, bottom to top: later ones play over earlier ones.
     pub regions: Vec<Region>,
 }
@@ -67,6 +71,8 @@ pub struct Project {
     tempo: f64,
     /// The master fader, linear: 1.0 is 0 dB.
     master_gain: f32,
+    /// Effects on the whole mix, before the master fader.
+    master_inserts: Vec<InsertSettings>,
     tracks: Vec<TrackSettings>,
     /// The next never-used engine slot.
     next_slot: usize,
@@ -87,6 +93,7 @@ impl Project {
             sample_rate,
             tempo: 120.0,
             master_gain: 1.0,
+            master_inserts: Vec::new(),
             tracks: Vec::new(),
             next_slot: 0,
             free_slots: Vec::new(),
@@ -133,6 +140,7 @@ impl Project {
             regions: Vec::new(),
             muted: false,
             soloed: false,
+            inserts: Vec::new(),
         });
         Command::SetTracks(self.build_tracks())
     }
@@ -155,6 +163,7 @@ impl Project {
             regions: Vec::new(),
             muted: false,
             soloed: false,
+            inserts: Vec::new(),
         });
         Ok(Command::SetTracks(self.build_tracks()))
     }
@@ -175,6 +184,12 @@ impl Project {
     pub fn add_plugin(&mut self, path: &str) -> Result<Vec<Command>, String> {
         let plugins = foss_daw_plugin_host::list_plugins(path).map_err(|e| e.to_string())?;
         let info = plugins.first().ok_or("no plugins in this file")?;
+        if info.kind == foss_daw_plugin_host::PluginKind::Effect {
+            return Err(format!(
+                "{} is an effect: add it to a track's inserts instead",
+                info.name
+            ));
+        }
         let slot = self.take_slot()?;
         let (handle, plugin) =
             foss_daw_plugin_host::load_plugin(path, &info.id, self.sample_rate as f64)
@@ -201,34 +216,46 @@ impl Project {
         if index >= self.tracks.len() {
             return Vec::new();
         }
-        let clear_slot = self.take_out(index);
+        let clear_slots = self.take_out(index);
         let mut commands = vec![Command::SetTracks(self.build_tracks())];
-        commands.extend(clear_slot);
+        commands.extend(clear_slots);
         commands
     }
 
-    /// Removes every track, the same way [`Project::remove_track`] does.
+    /// Removes every track and the master's effects, the same way
+    /// [`Project::remove_track`] does.
     fn remove_all_tracks(&mut self) -> Vec<Command> {
-        let mut commands = Vec::new();
+        let mut clear_slots = Vec::new();
         while !self.tracks.is_empty() {
-            commands.extend(self.take_out(self.tracks.len() - 1));
+            clear_slots.extend(self.take_out(self.tracks.len() - 1));
         }
-        commands.push(Command::SetTracks(Vec::new()));
+        clear_slots.extend(self.take_out_inserts(Chain::Master));
+        // Stop using the slots first, then empty them.
+        let mut commands = vec![
+            Command::SetTracks(Vec::new()),
+            Command::SetMasterInserts(Vec::new()),
+        ];
+        commands.extend(clear_slots);
         commands
     }
 
-    /// Takes one track out of the list, and returns the command that empties its slot, if any.
-    fn take_out(&mut self, index: usize) -> Option<Command> {
+    /// Takes one track out of the list, and returns the commands that empty its slots: its
+    /// instrument's, if any, and its effects'.
+    fn take_out(&mut self, index: usize) -> Vec<Command> {
+        let mut clear_slots = self.take_out_inserts(Chain::Track(index));
         // Close the editor right away; the plugin itself shuts down a moment later.
         if let Some(plugin) = self.plugin_mut(index) {
             plugin.close_editor();
         }
         let removed = self.tracks.remove(index);
         self.forget_regions(&removed.regions);
-        removed
-            .source
-            .slot()
-            .map(|slot| Command::ClearSlot { slot })
+        clear_slots.extend(
+            removed
+                .source
+                .slot()
+                .map(|slot| Command::ClearSlot { slot }),
+        );
+        clear_slots
     }
 
     /// Called once the engine has handed back the processor from `slot`, and it has been
@@ -382,6 +409,7 @@ impl Project {
             regions: Vec::new(),
             muted: false,
             soloed: false,
+            inserts: Vec::new(),
         });
         vec![
             Command::SetSlot { slot, processor },
@@ -411,6 +439,7 @@ impl Project {
                     .with_gain(s.gain)
                     .with_pan(s.pan)
                     .with_mute(self.is_silenced(index))
+                    .with_inserts(s.inserts.iter().map(InsertSettings::engine).collect())
             })
             .collect()
     }

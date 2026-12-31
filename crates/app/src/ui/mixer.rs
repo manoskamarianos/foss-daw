@@ -4,16 +4,28 @@
 //! arrange view, so both always show the same values.
 
 use super::DawApp;
+use crate::project::Chain;
 use eframe::egui::{self, Align, Layout, ScrollArea, Ui};
 use foss_daw_ui_kit::Theme;
 use foss_daw_ui_kit::level::{db_text, gain_to_position, position_to_gain};
 use foss_daw_ui_kit::widgets::{self as w, MeterState};
 
 /// How wide each strip is.
-const STRIP_WIDTH: f32 = 76.0;
+const STRIP_WIDTH: f32 = 88.0;
+
+/// How many characters of an effect's name fit on its button.
+const INSERT_NAME_CHARS: usize = 9;
 
 impl DawApp {
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
+        // Every strip leaves room for the longest chain, so the faders line up.
+        let chains = (0..self.project.tracks().len())
+            .map(Chain::Track)
+            .chain([Chain::Master]);
+        let rows = chains
+            .map(|chain| self.project.inserts(chain).len())
+            .max()
+            .unwrap_or(0);
         ScrollArea::horizontal()
             .id_salt("mixer")
             .auto_shrink(false)
@@ -22,6 +34,7 @@ impl DawApp {
                     for index in 0..self.project.tracks().len() {
                         let name = format!("{}. {}", index + 1, self.project.tracks()[index].name);
                         strip(ui, &name, |ui| {
+                            self.insert_list(ui, Chain::Track(index), rows);
                             self.mute_solo_buttons(ui, index);
                             self.pan_knob(ui, index);
                             let mut gain = self.project.tracks()[index].gain;
@@ -37,6 +50,7 @@ impl DawApp {
                     }
                     ui.add_space(ui.spacing().item_spacing.x * 2.0);
                     strip(ui, "Master", |ui| {
+                        self.insert_list(ui, Chain::Master, rows);
                         // Where the other strips' buttons and knob are, so the faders line up.
                         let theme = Theme::get(ui.ctx());
                         ui.add_space(theme.sizes.control_height + theme.sizes.knob_diameter);
@@ -49,6 +63,75 @@ impl DawApp {
                     });
                 });
             });
+    }
+
+    /// A chain's effects, one button each, then "+ Effect". `rows` is the longest chain's
+    /// length: shorter ones are padded to it.
+    ///
+    /// An effect's button is lit while it's on: click it to bypass it. Right-click it to
+    /// open its editor or remove it.
+    fn insert_list(&mut self, ui: &mut Ui, chain: Chain, rows: usize) {
+        let theme = Theme::get(ui.ctx());
+        let count = self.project.inserts(chain).len();
+        for index in 0..count {
+            let insert = &self.project.inserts(chain)[index];
+            let name = insert.name.clone();
+            let mut on = !insert.bypassed;
+            let has_editor = self.project.insert_has_editor(chain, index);
+            let button =
+                w::toggle(ui, &mut on, &shorten(&name, INSERT_NAME_CHARS)).on_hover_text(format!(
+                    "{name}
+Click: bypass. Right-click: editor, remove"
+                ));
+            if button.changed() {
+                let command = self.project.set_insert_bypass(chain, index, !on);
+                self.send(command);
+            }
+            let mut remove = false;
+            button.context_menu(|ui| {
+                if has_editor {
+                    let open = self.project.is_insert_editor_open(chain, index);
+                    let text = if open { "Close editor" } else { "Open editor" };
+                    if ui.button(text).clicked() {
+                        let result = self.project.toggle_insert_editor(chain, index);
+                        self.error = result.err();
+                        ui.close();
+                    }
+                }
+                if ui.button("Remove").clicked() {
+                    remove = true;
+                    ui.close();
+                }
+            });
+            if remove {
+                let commands = self.project.remove_insert(chain, index);
+                self.apply(Ok(commands));
+                break; // the list changed under us; it's drawn again next frame
+            }
+        }
+        let row = theme.sizes.control_height + ui.spacing().item_spacing.y;
+        ui.add_space(row * rows.saturating_sub(count) as f32);
+
+        let add = w::button(ui, "+ Effect");
+        let plugin = std::path::Path::new(&self.plugin_path)
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        egui::Popup::menu(&add).show(|ui| {
+            if ui
+                .button(format!("Plugin: {plugin}"))
+                .on_hover_text("The plugin path in the browser")
+                .clicked()
+            {
+                let result = self.project.add_effect(chain, &self.plugin_path);
+                self.apply(result);
+                ui.close();
+            }
+            if ui.button("Utility (volume)").clicked() {
+                let result = self.project.add_utility(chain);
+                self.apply(result);
+                ui.close();
+            }
+        });
     }
 
     /// A track's Mute and Solo buttons. Solos add up; Ctrl+click solos only this track.
@@ -153,6 +236,16 @@ fn fader_and_meter(ui: &mut Ui, gain: &mut f32, meter: Option<&mut MeterState>) 
     });
     w::value_label(ui, &db_text(*gain));
     changed
+}
+
+/// Cuts `text` to at most `chars` characters, ending in "…" if it was longer.
+fn shorten(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(chars.saturating_sub(1)).collect();
+    short.push('…');
+    short
 }
 
 /// A pan position as text: "Center", "30% L" or "30% R".

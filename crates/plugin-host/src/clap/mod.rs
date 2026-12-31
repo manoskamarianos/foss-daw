@@ -3,7 +3,7 @@
 mod editor;
 mod main_thread;
 
-use crate::PluginInfo;
+use crate::{PluginInfo, PluginKind};
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{GuiSize, HostGui, HostGuiImpl, PluginGui};
 use clack_extensions::state::{HostState, PluginState};
@@ -37,6 +37,7 @@ pub(crate) fn list(path: &str) -> Result<Vec<PluginInfo>, Box<dyn Error>> {
                 .name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            kind: PluginKind::from_tags(descriptor.features().filter_map(|f| f.to_str().ok())),
         })
         .collect();
     Ok(plugins)

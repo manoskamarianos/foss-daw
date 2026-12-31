@@ -6,10 +6,12 @@
 
 use super::notes::{MIN_NOTE_LENGTH, MidiContent, Note, TOP_PITCH};
 use super::regions::{MIN_REGION_LENGTH, Region, TICKS_PER_BEAT, Ticks};
-use super::{Project, SourceSettings, TrackSettings, load_wav};
+use super::{
+    Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings, load_wav,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use foss_daw_engine::{Command, Processor, Synth};
+use foss_daw_engine::{Command, Processor, Synth, Utility};
 use foss_daw_plugin_host::PluginHandle;
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +21,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// - 1: tracks only.
 /// - 2: regions and their notes. Version 1 files still load, with no regions.
-///   Mute, solo and the master gain were added later without a bump: older version 2
-///   apps can safely ignore them, and files without them load unmuted at 0 dB.
+///   Mute, solo, the master gain and inserts were added later without a bump: older
+///   version 2 apps can safely ignore them, and files without them load unmuted at 0 dB
+///   with no effects.
 const VERSION: u32 = 2;
 
 /// A whole project file.
@@ -35,6 +38,9 @@ struct ProjectFile {
     #[serde(default = "default_ticks_per_beat")]
     ticks_per_beat: Ticks,
     tracks: Vec<TrackFile>,
+    /// The master's effects. Optional, so files without them still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    master_inserts: Vec<InsertFile>,
 }
 
 fn unity() -> f32 {
@@ -60,6 +66,9 @@ struct TrackFile {
     #[serde(default, skip_serializing_if = "is_false")]
     soloed: bool,
     source: SourceFile,
+    /// The track's effects, in order. Optional, so files without them still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inserts: Vec<InsertFile>,
     /// Only instrument tracks have any. Optional, so version 1 files still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     regions: Vec<RegionFile>,
@@ -108,6 +117,48 @@ enum SourceFile {
     },
 }
 
+/// An effect in a chain. Saved as e.g. `{ "name": "Utility", "type": "utility", "gain": 1.0 }`.
+#[derive(Serialize, Deserialize)]
+struct InsertFile {
+    name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    bypassed: bool,
+    #[serde(flatten)]
+    effect: EffectFile,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EffectFile {
+    Utility {
+        gain: f32,
+    },
+    Plugin {
+        path: String,
+        id: String,
+        /// The plugin's settings, as base64 text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+    },
+}
+
+/// An effect read from a file, loaded but with no slot assigned yet.
+struct LoadedInsert {
+    name: String,
+    bypassed: bool,
+    effect: LoadedEffect,
+}
+
+enum LoadedEffect {
+    Utility(f32),
+    Plugin {
+        path: String,
+        id: String,
+        handle: PluginHandle,
+        plugin: Box<dyn Processor>,
+    },
+}
+
 /// What loading returns: the engine commands, and warnings about anything that didn't
 /// come back fully (for example a plugin that refused its saved settings).
 pub struct Loaded {
@@ -124,6 +175,7 @@ struct LoadedTrack {
     soloed: bool,
     source: LoadedSource,
     regions: Vec<RegionFile>,
+    inserts: Vec<LoadedInsert>,
 }
 
 enum LoadedSource {
@@ -165,6 +217,11 @@ impl Project {
                 pan: track.pan,
                 muted: track.muted,
                 soloed: track.soloed,
+                inserts: track
+                    .inserts
+                    .iter()
+                    .map(|insert| insert_file(insert, &state_of))
+                    .collect(),
                 regions: track
                     .regions
                     .iter()
@@ -193,6 +250,11 @@ impl Project {
             master_gain: self.master_gain,
             ticks_per_beat: TICKS_PER_BEAT,
             tracks,
+            master_inserts: self
+                .master_inserts
+                .iter()
+                .map(|insert| insert_file(insert, &state_of))
+                .collect(),
         };
 
         let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
@@ -223,10 +285,16 @@ impl Project {
             .into_iter()
             .map(|track| self.load_track(track, &mut warnings))
             .collect::<Result<Vec<_>, _>>()?;
+        let master_inserts = file
+            .master_inserts
+            .into_iter()
+            .map(|insert| self.load_insert(insert, "the master", &mut warnings))
+            .collect::<Result<Vec<_>, _>>()?;
         let needed = loaded
             .iter()
-            .filter(|t| !matches!(t.source, LoadedSource::Ready(_)))
-            .count();
+            .map(|t| usize::from(!matches!(t.source, LoadedSource::Ready(_))) + t.inserts.len())
+            .sum::<usize>()
+            + master_inserts.len();
         let current = self
             .tracks
             .iter()
@@ -236,7 +304,7 @@ impl Project {
         // so the new project has to fit beside it for a moment.
         if needed > self.slots_available() {
             return Err(format!(
-                "the project needs {needed} instrument slots, but only {} are free ({current} in use)",
+                "the project needs {needed} instrument and effect slots, but only {} are free ({current} in use)",
                 self.slots_available()
             ));
         }
@@ -282,11 +350,15 @@ impl Project {
                 regions: Vec::new(),
                 muted: track.muted,
                 soloed: track.soloed,
+                inserts: Vec::new(),
             });
             let index = self.tracks.len() - 1;
+            self.restore_inserts(Chain::Track(index), track.inserts, &mut commands)?;
             self.load_regions(index, track.regions, file.ticks_per_beat, &mut warnings);
         }
+        self.restore_inserts(Chain::Master, master_inserts, &mut commands)?;
         commands.push(Command::SetTracks(self.build_tracks()));
+        commands.push(Command::SetMasterInserts(self.master_chain()));
         Ok(Loaded { commands, warnings })
     }
 
@@ -314,25 +386,9 @@ impl Project {
             }
             SourceFile::Synth => LoadedSource::Synth(Box::new(Synth::new(self.sample_rate))),
             SourceFile::Plugin { path, id, state } => {
-                let (mut handle, plugin) =
-                    foss_daw_plugin_host::load_plugin(&path, &id, self.sample_rate as f64)
-                        .map_err(|e| {
-                            format!("track \"{}\": couldn't load {path}: {e}", track.name)
-                        })?;
-                // Bad settings aren't worth failing the whole project for: the plugin
-                // just starts with its defaults, and the user is told.
-                if let Some(state) = state {
-                    let restored = BASE64
-                        .decode(state)
-                        .map_err(|e| format!("its saved settings are damaged: {e}"))
-                        .and_then(|bytes| handle.load_state(&bytes));
-                    if let Err(e) = restored {
-                        warnings.push(format!(
-                            "track \"{}\" starts with default settings: {e}",
-                            track.name
-                        ));
-                    }
-                }
+                let place = format!("track \"{}\"", track.name);
+                let (handle, plugin) =
+                    self.load_plugin_file(&path, &id, state, &place, warnings)?;
                 LoadedSource::Plugin {
                     path,
                     id,
@@ -341,6 +397,12 @@ impl Project {
                 }
             }
         };
+        let place = format!("track \"{}\"", track.name);
+        let inserts = track
+            .inserts
+            .into_iter()
+            .map(|insert| self.load_insert(insert, &place, warnings))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(LoadedTrack {
             name: track.name,
             gain: track.gain,
@@ -349,7 +411,99 @@ impl Project {
             soloed: track.soloed,
             source,
             regions: track.regions,
+            inserts,
         })
+    }
+
+    /// Loads a plugin and gives it its saved settings. `place` names where it is, for
+    /// messages, like `track "Bass"`.
+    fn load_plugin_file(
+        &self,
+        path: &str,
+        id: &str,
+        state: Option<String>,
+        place: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<(PluginHandle, Box<dyn Processor>), String> {
+        let (mut handle, plugin) =
+            foss_daw_plugin_host::load_plugin(path, id, self.sample_rate as f64)
+                .map_err(|e| format!("{place}: couldn't load {path}: {e}"))?;
+        // Bad settings aren't worth failing the whole project for: the plugin just starts
+        // with its defaults, and the user is told.
+        if let Some(state) = state {
+            let restored = BASE64
+                .decode(state)
+                .map_err(|e| format!("its saved settings are damaged: {e}"))
+                .and_then(|bytes| handle.load_state(&bytes));
+            if let Err(e) = restored {
+                warnings.push(format!("{place}: {path} starts with default settings: {e}"));
+            }
+        }
+        Ok((handle, plugin))
+    }
+
+    /// Loads what one saved effect needs.
+    fn load_insert(
+        &self,
+        insert: InsertFile,
+        place: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<LoadedInsert, String> {
+        let effect = match insert.effect {
+            EffectFile::Utility { gain } => LoadedEffect::Utility(gain),
+            EffectFile::Plugin { path, id, state } => {
+                let place = format!("{place}, effect \"{}\"", insert.name);
+                let (handle, plugin) =
+                    self.load_plugin_file(&path, &id, state, &place, warnings)?;
+                LoadedEffect::Plugin {
+                    path,
+                    id,
+                    handle,
+                    plugin,
+                }
+            }
+        };
+        Ok(LoadedInsert {
+            name: insert.name,
+            bypassed: insert.bypassed,
+            effect,
+        })
+    }
+
+    /// Gives loaded effects their slots and puts them in a chain. Only the commands that
+    /// fill the slots are added: the chains are sent once, at the end of loading.
+    fn restore_inserts(
+        &mut self,
+        chain: Chain,
+        inserts: Vec<LoadedInsert>,
+        commands: &mut Vec<Command>,
+    ) -> Result<(), String> {
+        for insert in inserts {
+            let slot = self.take_slot()?;
+            let (effect, processor): (EffectSettings, Box<dyn Processor>) = match insert.effect {
+                LoadedEffect::Utility(gain) => (
+                    EffectSettings::Utility { gain },
+                    Box::new(Utility::new(gain)),
+                ),
+                LoadedEffect::Plugin {
+                    path,
+                    id,
+                    handle,
+                    plugin,
+                } => {
+                    self.plugins.push((slot, handle));
+                    (EffectSettings::Plugin { path, id }, plugin)
+                }
+            };
+            commands.push(Command::SetSlot { slot, processor });
+            self.chain_mut(chain).push(InsertSettings {
+                name: insert.name,
+                slot,
+                bypassed: insert.bypassed,
+                effect,
+            });
+        }
+        Ok(())
     }
 
     /// A region as it's saved.
@@ -417,6 +571,22 @@ impl Project {
             };
             self.tracks[track].regions.push(region);
         }
+    }
+}
+
+/// An effect as it's saved. `state_of` gives a plugin's saved settings by slot.
+fn insert_file(insert: &InsertSettings, state_of: &impl Fn(usize) -> Option<String>) -> InsertFile {
+    InsertFile {
+        name: insert.name.clone(),
+        bypassed: insert.bypassed,
+        effect: match &insert.effect {
+            EffectSettings::Utility { gain } => EffectFile::Utility { gain: *gain },
+            EffectSettings::Plugin { path, id } => EffectFile::Plugin {
+                path: path.clone(),
+                id: id.clone(),
+                state: state_of(insert.slot),
+            },
+        },
     }
 }
 
@@ -590,6 +760,39 @@ mod tests {
         project.load(&path).unwrap();
 
         assert!(project.tracks()[0].regions.is_empty());
+    }
+
+    #[test]
+    fn inserts_load_back_the_same() {
+        let mut project = Project::new(48_000.0);
+        project.add_sine(220.0);
+        project.add_utility(Chain::Track(0)).unwrap();
+        project.add_utility(Chain::Track(0)).unwrap();
+        project.set_insert_bypass(Chain::Track(0), 1, true);
+        project.add_utility(Chain::Master).unwrap();
+
+        let path = temp_path("foss-daw-inserts-test.fdaw");
+        project.save(&path).unwrap();
+        let mut loaded = Project::new(48_000.0);
+        let commands = loaded.load(&path).unwrap().commands;
+
+        let summary = |p: &Project, chain| -> Vec<(String, bool)> {
+            p.inserts(chain)
+                .iter()
+                .map(|i| (i.name.clone(), i.bypassed))
+                .collect()
+        };
+        let track = Chain::Track(0);
+        assert_eq!(summary(&loaded, track), summary(&project, track));
+        assert_eq!(
+            summary(&loaded, Chain::Master),
+            summary(&project, Chain::Master)
+        );
+        let filled = commands
+            .iter()
+            .filter(|c| matches!(c, Command::SetSlot { .. }))
+            .count();
+        assert_eq!(filled, 3, "one slot per effect");
     }
 
     #[test]

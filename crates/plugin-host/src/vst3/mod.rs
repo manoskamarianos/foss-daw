@@ -9,7 +9,7 @@ mod host;
 mod module;
 mod processor;
 
-use crate::PluginInfo;
+use crate::{PluginInfo, PluginKind};
 use editor::Editor;
 use foss_daw_engine::MAX_BLOCK;
 use host::{ComponentHandler, HostApplication, MemoryStream};
@@ -31,8 +31,8 @@ use vst3::Steinberg::Vst::{
     SpeakerArrangement,
 };
 use vst3::Steinberg::{
-    FUnknown, IBStream, IPluginBaseTrait, IPluginFactory3, IPluginFactory3Trait,
-    IPluginFactoryTrait, PClassInfo, TUID, kResultOk,
+    FUnknown, IBStream, IPluginBaseTrait, IPluginFactory2, IPluginFactory2Trait, IPluginFactory3,
+    IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, kResultOk,
 };
 use vst3::{ComPtr, ComWrapper, Interface};
 
@@ -71,6 +71,22 @@ fn text(chars: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Whether a class is an instrument or an effect, from its sub-categories (like
+/// "Instrument|Synth" or "Fx|Delay"). Those need the newer factory interface; without
+/// it, the plugin doesn't say.
+fn kind_of(factory: &ComPtr<vst3::Steinberg::IPluginFactory>, index: i32) -> PluginKind {
+    let Some(factory2) = factory.cast::<IPluginFactory2>() else {
+        return PluginKind::Unknown;
+    };
+    // SAFETY: an all-zero `PClassInfo2` is valid (it's plain numbers and characters).
+    let mut info: PClassInfo2 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid place to write the class info.
+    if unsafe { factory2.getClassInfo2(index, &mut info) } != kResultOk {
+        return PluginKind::Unknown;
+    }
+    PluginKind::from_tags(text(&info.subCategories).split('|'))
+}
+
 /// Lists the plugins inside a `.vst3` bundle.
 pub(crate) fn list(path: &str) -> Result<Vec<PluginInfo>, Box<dyn Error>> {
     let module = Module::open(path)?;
@@ -88,6 +104,7 @@ pub(crate) fn list(path: &str) -> Result<Vec<PluginInfo>, Box<dyn Error>> {
             plugins.push(PluginInfo {
                 id: id_to_string(&info.cid),
                 name: text(&info.name),
+                kind: kind_of(factory, index),
             });
         }
     }
