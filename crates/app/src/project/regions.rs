@@ -9,7 +9,7 @@ use super::Project;
 use super::notes::MidiContent;
 
 /// Ticks in one beat.
-pub const TICKS_PER_BEAT: Ticks = 960;
+pub const TICKS_PER_BEAT: Ticks = foss_daw_engine::TICKS_PER_BEAT;
 /// The shortest a region can be: a sixteenth note.
 pub const MIN_REGION_LENGTH: Ticks = TICKS_PER_BEAT / 4;
 

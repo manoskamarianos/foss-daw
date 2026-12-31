@@ -14,7 +14,7 @@ mod transport;
 
 use crate::project::Project;
 use eframe::egui;
-use foss_daw_engine::{Command, EngineHandle};
+use foss_daw_engine::{Command, EngineHandle, NoteEvent};
 use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
 
 /// Computer keys laid out like a piano, starting at middle C (note 60).
@@ -56,6 +56,8 @@ struct DawApp {
     free_placement: bool,
     /// The region open in the piano roll, if any.
     piano_roll: Option<piano_roll::PianoRoll>,
+    /// The notes the engine was last sent, to tell when they need sending again.
+    sequence: Vec<NoteEvent>,
     /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
     plugin_path: String,
     /// The project file Save and Load use.
@@ -83,6 +85,20 @@ impl DawApp {
                 }
             }
             Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// Sends the engine the notes to play, if they changed this frame. Rebuilding them every
+    /// frame is simpler than tracking every edit, and cheap at this size.
+    fn send_sequence(&mut self) {
+        let sequence = self.project.sequence();
+        if sequence == self.sequence {
+            return;
+        }
+        // Only remembered once sent, so a full queue is retried next frame.
+        match self.handle.send(Command::SetSequence(sequence.clone())) {
+            Ok(()) => self.sequence = sequence,
+            Err(err) => eprintln!("{err}"),
         }
     }
 
@@ -193,6 +209,7 @@ impl eframe::App for DawApp {
             .frame(egui::Frame::new().fill(theme.colors.background))
             .show(ui, |ui| self.arrange(ui));
         self.keyboard(ui);
+        self.send_sequence();
 
         if self.playing {
             ui.ctx().request_repaint();
@@ -231,6 +248,7 @@ pub fn run(
         split_at: 0,
         free_placement: false,
         piano_roll: None,
+        sequence: Vec::new(),
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
         project_path: "project.fdaw".to_string(),
         error: None,

@@ -3,6 +3,7 @@
 
 mod file;
 mod notes;
+mod playback;
 mod regions;
 
 use foss_daw_engine::{Clip, Command, MAX_SLOTS, Processor, Sine, Source, Synth, Track};
