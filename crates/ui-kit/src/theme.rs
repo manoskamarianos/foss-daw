@@ -64,6 +64,14 @@ pub struct Colors {
     /// The blocks on a track's timeline.
     #[serde(with = "hex")]
     pub region: Color32,
+    /// Notes in the piano roll, and in the previews inside regions.
+    #[serde(with = "hex")]
+    pub note: Color32,
+    /// The piano roll's keyboard.
+    #[serde(with = "hex")]
+    pub key_white: Color32,
+    #[serde(with = "hex")]
+    pub key_black: Color32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,6 +99,12 @@ pub struct Sizes {
     pub ruler_height: f32,
     /// Starting width of the browser panel.
     pub browser_width: f32,
+    /// Starting height of the piano roll panel.
+    pub piano_roll_height: f32,
+    /// Height of one pitch row in the piano roll.
+    pub note_height: f32,
+    /// Width of the piano roll's keyboard.
+    pub keyboard_width: f32,
 }
 
 /// The built-in dark theme's colors.
@@ -114,6 +128,9 @@ impl Default for Colors {
             grid_bar: Color32::from_rgb(54, 57, 64),
             playhead: Color32::from_rgb(240, 240, 240),
             region: Color32::from_rgb(70, 110, 165),
+            note: Color32::from_rgb(130, 180, 240),
+            key_white: Color32::from_rgb(205, 207, 212),
+            key_black: Color32::from_rgb(28, 29, 32),
         }
     }
 }
@@ -135,6 +152,9 @@ impl Default for Sizes {
             track_header_width: 300.0,
             ruler_height: 24.0,
             browser_width: 240.0,
+            piano_roll_height: 320.0,
+            note_height: 12.0,
+            keyboard_width: 52.0,
         }
     }
 }

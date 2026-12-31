@@ -5,8 +5,10 @@
 //! time. Regions are drawn and edited in `regions.rs`.
 
 use super::{BEATS_PER_BAR, DawApp};
-use eframe::egui::{self, Align, Align2, FontId, Layout, Rect, Sense, Stroke, Ui, UiBuilder};
-use foss_daw_ui_kit::{Theme, widgets as w};
+use eframe::egui::{
+    self, Align, Align2, FontId, Layout, Painter, Rect, Sense, Stroke, Ui, UiBuilder,
+};
+use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
 
 /// The closest grid lines may get, in pixels, before the grid gets coarser.
 pub(super) const MIN_LINE_GAP: f32 = 8.0;
@@ -38,37 +40,11 @@ impl DawApp {
         let headers = Rect::from_x_y_ranges(area.left()..=left, area.y_range());
         painter.rect_filled(headers, 0.0, colors.panel);
 
-        // Grid lines, as fine as the zoom allows; bar lines stand out.
         let on_timeline = painter.with_clip_rect(timeline);
-        let step = view.grid_step(MIN_LINE_GAP, BEATS_PER_BAR);
-        for (beat, x) in view.lines(step, left, width) {
-            let color = if beat % BEATS_PER_BAR == 0.0 {
-                colors.grid_bar
-            } else {
-                colors.grid
-            };
-            on_timeline.vline(x, ruler_bottom..=area.bottom(), Stroke::new(1.0, color));
-        }
-
-        // Bar numbers in the ruler, spaced so they don't crowd.
-        let label_step = view
-            .grid_step(MIN_LABEL_GAP, BEATS_PER_BAR)
-            .max(BEATS_PER_BAR);
-        for (beat, x) in view.lines(label_step, left, width) {
-            let bar = beat / BEATS_PER_BAR + 1.0;
-            on_timeline.vline(
-                x,
-                area.top()..=ruler_bottom,
-                Stroke::new(1.0, colors.grid_bar),
-            );
-            on_timeline.text(
-                egui::pos2(x + 4.0, (area.top() + ruler_bottom) / 2.0),
-                Align2::LEFT_CENTER,
-                format!("{bar}"),
-                FontId::proportional(sizes.text_size * 0.9),
-                colors.text_dim,
-            );
-        }
+        let lanes = Rect::from_x_y_ranges(left..=area.right(), ruler_bottom..=area.bottom());
+        draw_grid(&on_timeline, view, lanes, &theme);
+        let ruler = Rect::from_x_y_ranges(left..=area.right(), area.top()..=ruler_bottom);
+        draw_ruler(&on_timeline, view, ruler, &theme);
         painter.hline(
             area.x_range(),
             ruler_bottom,
@@ -188,5 +164,36 @@ fn pan_text(pan: f32) -> String {
         format!("Pan: {percent:.0}% L")
     } else {
         format!("Pan: {percent:.0}% R")
+    }
+}
+
+/// Grid lines across `area`, as fine as the zoom allows; bar lines stand out.
+pub(super) fn draw_grid(painter: &Painter, view: &TimelineView, area: Rect, theme: &Theme) {
+    let step = view.grid_step(MIN_LINE_GAP, BEATS_PER_BAR);
+    for (beat, x) in view.lines(step, area.left(), area.width()) {
+        let color = if beat % BEATS_PER_BAR == 0.0 {
+            theme.colors.grid_bar
+        } else {
+            theme.colors.grid
+        };
+        painter.vline(x, area.y_range(), Stroke::new(1.0, color));
+    }
+}
+
+/// Bar numbers in `ruler`, spaced so they don't crowd.
+pub(super) fn draw_ruler(painter: &Painter, view: &TimelineView, ruler: Rect, theme: &Theme) {
+    let label_step = view
+        .grid_step(MIN_LABEL_GAP, BEATS_PER_BAR)
+        .max(BEATS_PER_BAR);
+    for (beat, x) in view.lines(label_step, ruler.left(), ruler.width()) {
+        let bar = beat / BEATS_PER_BAR + 1.0;
+        painter.vline(x, ruler.y_range(), Stroke::new(1.0, theme.colors.grid_bar));
+        painter.text(
+            egui::pos2(x + 4.0, ruler.center().y),
+            Align2::LEFT_CENTER,
+            format!("{bar}"),
+            FontId::proportional(theme.sizes.text_size * 0.9),
+            theme.colors.text_dim,
+        );
     }
 }

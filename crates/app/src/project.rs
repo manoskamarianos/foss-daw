@@ -2,6 +2,7 @@
 //! The engine only ever gets compiled copies of it.
 
 mod file;
+mod notes;
 mod regions;
 
 use foss_daw_engine::{Clip, Command, MAX_SLOTS, Processor, Sine, Source, Synth, Track};
@@ -9,7 +10,8 @@ use foss_daw_plugin_host::PluginHandle;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use regions::{ContentId, MidiContent, Region, RegionId, TICKS_PER_BEAT, Ticks};
+pub use notes::{MidiContent, NoteId};
+pub use regions::{ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
 
 /// What a track plays, as the app remembers it.
 pub enum SourceSettings {

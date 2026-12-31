@@ -8,6 +8,7 @@
 
 mod arrange;
 mod browser;
+mod piano_roll;
 mod regions;
 mod transport;
 
@@ -53,6 +54,8 @@ struct DawApp {
     split_at: crate::project::Ticks,
     /// Alt is held: regions go exactly where the mouse is, not onto the grid.
     free_placement: bool,
+    /// The region open in the piano roll, if any.
+    piano_roll: Option<piano_roll::PianoRoll>,
     /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
     plugin_path: String,
     /// The project file Save and Load use.
@@ -114,7 +117,10 @@ impl DawApp {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let Some(track) = self.project.instrument_track() else {
+        // The track of the region open in the piano roll, or else the first instrument track.
+        let open = self.piano_roll.as_ref();
+        let open_track = open.and_then(|roll| self.project.region_track(roll.region));
+        let Some(track) = open_track.or(self.project.instrument_track()) else {
             return; // no instrument track yet
         };
 
@@ -175,6 +181,14 @@ impl eframe::App for DawApp {
             // A copy, because the browser itself needs `self` (and dragging it closed sets this).
             .show_collapsible(ui, &mut show_browser, |ui| self.browser(ui));
         self.show_browser = show_browser;
+        if self.piano_roll.is_some() {
+            egui::Panel::bottom("piano roll")
+                .frame(theme.panel_frame())
+                .resizable(true)
+                .default_size(theme.sizes.piano_roll_height)
+                .size_range(160.0..=800.0)
+                .show(ui, |ui| self.piano_roll(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.colors.background))
             .show(ui, |ui| self.arrange(ui));
@@ -216,6 +230,7 @@ pub fn run(
         drag: None,
         split_at: 0,
         free_placement: false,
+        piano_roll: None,
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
         project_path: "project.fdaw".to_string(),
         error: None,

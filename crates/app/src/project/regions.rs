@@ -1,11 +1,12 @@
 //! Regions: the blocks on an instrument track's timeline. Each one shows a stretch of its
-//! own content (its notes, once the piano roll exists).
+//! own content: its notes (see `notes.rs`).
 //!
 //! Times are whole ticks, 960 to a beat, so they never drift and triplets land exactly.
 //! The content is stored apart from the region, under its own ID, so that linked copies
 //! (several regions sharing one content) can be added later.
 
 use super::Project;
+use super::notes::MidiContent;
 
 /// Ticks in one beat.
 pub const TICKS_PER_BEAT: Ticks = 960;
@@ -38,10 +39,6 @@ impl Region {
         self.start + self.length
     }
 }
-
-/// What a MIDI region plays. Empty for now: notes come with the piano roll.
-#[derive(Clone, Debug, Default)]
-pub struct MidiContent {}
 
 impl Project {
     /// Whether a track can hold regions: only instrument tracks (synths and plugins) can.
@@ -166,8 +163,13 @@ impl Project {
         }
     }
 
+    /// Which track a region is on.
+    pub fn region_track(&self, id: RegionId) -> Option<usize> {
+        self.find_region(id).map(|(track, _)| track)
+    }
+
     /// Which track a region is on, and where in that track's list.
-    fn find_region(&self, id: RegionId) -> Option<(usize, usize)> {
+    pub(super) fn find_region(&self, id: RegionId) -> Option<(usize, usize)> {
         self.tracks.iter().enumerate().find_map(|(track, t)| {
             let index = t.regions.iter().position(|r| r.id == id)?;
             Some((track, index))
@@ -179,14 +181,17 @@ impl Project {
         Some(&mut self.tracks[track].regions[index])
     }
 
-    fn new_region_id(&mut self) -> RegionId {
+    pub(super) fn new_id(&mut self) -> u64 {
         self.next_id += 1;
-        RegionId(self.next_id)
+        self.next_id
+    }
+
+    fn new_region_id(&mut self) -> RegionId {
+        RegionId(self.new_id())
     }
 
     fn new_content(&mut self, content: MidiContent) -> ContentId {
-        self.next_id += 1;
-        let id = ContentId(self.next_id);
+        let id = ContentId(self.new_id());
         self.contents.insert(id, content);
         id
     }
