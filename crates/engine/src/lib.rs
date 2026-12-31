@@ -138,6 +138,44 @@ impl Processor for Synth {
     }
 }
 
+/// A built-in effect that changes the volume. The simplest insert there is: handy for
+/// trying effects without a plugin, and for tests.
+pub struct Utility {
+    gain: f32,
+}
+
+impl Utility {
+    /// `gain` is linear: 0.5 is about −6 dB.
+    pub fn new(gain: f32) -> Self {
+        Self { gain }
+    }
+}
+
+impl Processor for Utility {
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for sample in left.iter_mut().chain(right.iter_mut()) {
+            *sample *= self.gain;
+        }
+    }
+}
+
+/// One effect in a chain: the processor in `slot`, run on the audio in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Insert {
+    pub slot: usize,
+    /// Skipped: the sound passes through untouched, and the processor isn't run.
+    pub bypassed: bool,
+}
+
+/// Runs a chain of effects, in order, on audio in place. Empty slots are skipped.
+fn run_chain(inserts: &[Insert], slots: &mut Slots, left: &mut [f32], right: &mut [f32]) {
+    for insert in inserts.iter().filter(|i| !i.bypassed) {
+        if let Some(Some(processor)) = slots.get_mut(insert.slot) {
+            processor.process(left, right);
+        }
+    }
+}
+
 /// The most frames the engine processes in one go. Bigger buffers from the
 /// sound card are split into blocks of this size.
 pub const MAX_BLOCK: usize = 512;
@@ -161,7 +199,7 @@ pub trait Processor: Send {
 
 /// How many processors (instruments and effects) the engine can hold. The slots are
 /// allocated once, when the engine is created, so filling them never allocates.
-pub const MAX_SLOTS: usize = 64;
+pub const MAX_SLOTS: usize = 256;
 
 /// The engine's processor slots. `None` means the slot is empty.
 type Slots = Vec<Option<Box<dyn Processor>>>;
@@ -261,6 +299,8 @@ pub struct Track {
     pan: f32,
     /// Silenced: it still runs (an instrument keeps its notes going), but nothing comes out.
     muted: bool,
+    /// Effects run on the track's sound, in order, before the fader.
+    inserts: Vec<Insert>,
     /// This track's audio for the current block. Allocated once, in `new`.
     left: Vec<f32>,
     right: Vec<f32>,
@@ -273,6 +313,7 @@ impl Track {
             gain: 0.2,
             pan: 0.0,
             muted: false,
+            inserts: Vec::new(),
             left: vec![0.0; MAX_BLOCK],
             right: vec![0.0; MAX_BLOCK],
         }
@@ -285,6 +326,12 @@ impl Track {
     }
 
     /// Sets whether it's muted when building a track.
+    /// Sets the track's effects when building it.
+    pub fn with_inserts(mut self, inserts: Vec<Insert>) -> Self {
+        self.inserts = inserts;
+        self
+    }
+
     pub fn with_mute(mut self, muted: bool) -> Self {
         self.muted = muted;
         self
@@ -332,6 +379,9 @@ impl Track {
             }
         }
 
+        // Effects run even when stopped, so a reverb's tail rings out.
+        run_chain(&self.inserts, slots, left, right);
+
         let angle = (self.pan + 1.0) * FRAC_PI_4;
         let gain = if self.muted { 0.0 } else { self.gain };
         let (left_gain, right_gain) = (gain * angle.cos(), gain * angle.sin());
@@ -373,6 +423,9 @@ pub enum Command {
     },
     /// The master fader: scales everything that goes to the speakers (1.0 is 0 dB).
     SetMasterGain(f32),
+    /// Replaces the master's effects, which run on the mix before the master fader.
+    /// The old list goes back to the main thread to be freed.
+    SetMasterInserts(Vec<Insert>),
     SetMute {
         track: usize,
         muted: bool,
@@ -392,6 +445,7 @@ pub enum Command {
 enum Garbage {
     Tracks(Vec<Track>),
     Sequence(Vec<NoteEvent>),
+    Inserts(Vec<Insert>),
     /// A processor, and the slot it came out of.
     Processor {
         slot: usize,
@@ -424,6 +478,7 @@ impl EngineHandle {
             match old {
                 Garbage::Tracks(tracks) => drop(tracks),
                 Garbage::Sequence(sequence) => drop(sequence),
+                Garbage::Inserts(inserts) => drop(inserts),
                 Garbage::Processor { slot, processor } => {
                     // Dropping a plugin processor here also stops it, on the main thread.
                     drop(processor);
@@ -472,6 +527,10 @@ pub struct Engine {
     meters: [Meter; MAX_METERED_TRACKS],
     master_meter: Meter,
     master_gain: f32,
+    master_inserts: Vec<Insert>,
+    /// The mix of all tracks for the current block. Allocated once, in `new`.
+    master_left: Vec<f32>,
+    master_right: Vec<f32>,
 }
 
 impl Engine {
@@ -495,6 +554,9 @@ impl Engine {
             meters: [Meter::default(); MAX_METERED_TRACKS],
             master_meter: Meter::default(),
             master_gain: 1.0,
+            master_inserts: Vec::new(),
+            master_left: vec![0.0; MAX_BLOCK],
+            master_right: vec![0.0; MAX_BLOCK],
         };
         let handle = EngineHandle {
             commands: command_tx,
@@ -565,6 +627,10 @@ impl Engine {
                     }
                 }
                 Command::SetMasterGain(gain) => self.master_gain = gain,
+                Command::SetMasterInserts(inserts) => {
+                    let old = std::mem::replace(&mut self.master_inserts, inserts);
+                    self.throw_away(Garbage::Inserts(old));
+                }
                 Command::SetMute { track, muted } => {
                     if let Some(t) = self.tracks.get_mut(track) {
                         t.muted = muted;
@@ -660,16 +726,32 @@ impl Engine {
             }
         }
 
-        // 2. Mix the tracks frame by frame (the master bus), and add the metronome.
+        // 2. Mix the tracks into the master bus, and run the master's effects on it.
+        let (master_left, master_right) = (
+            &mut self.master_left[..frames],
+            &mut self.master_right[..frames],
+        );
+        master_left.fill(0.0);
+        master_right.fill(0.0);
+        for track in &self.tracks {
+            for i in 0..frames {
+                master_left[i] += track.left[i];
+                master_right[i] += track.right[i];
+            }
+        }
+        run_chain(
+            &self.master_inserts,
+            &mut self.slots,
+            master_left,
+            master_right,
+        );
+
+        // 3. The master fader, then the metronome (which stays out of the effects), frame by
+        //    frame into the sound card's buffer.
         let mut master = Sums::default();
         for (i, frame) in block.chunks_mut(channels).enumerate() {
-            let (mut left, mut right) = (0.0, 0.0);
-            for track in &self.tracks {
-                left += track.left[i];
-                right += track.right[i];
-            }
-            left *= self.master_gain;
-            right *= self.master_gain;
+            let mut left = self.master_left[i] * self.master_gain;
+            let mut right = self.master_right[i] * self.master_gain;
 
             if self.transport.playing {
                 if self.transport.is_on_beat() {
@@ -886,7 +968,18 @@ mod tests {
 
         // Swapping sequences, and playing their notes, doesn't allocate either.
         let synth = synth_track(&mut handle, 0);
+        // With effects on the track and on the master, one of them bypassed.
+        put(&mut handle, 1, Utility::new(0.5));
+        put(&mut handle, 2, Utility::new(0.5));
+        let bypassed = Insert {
+            slot: 1,
+            bypassed: true,
+        };
+        let synth = synth.with_inserts(vec![insert(1), bypassed]);
         handle.send(Command::SetTracks(vec![synth])).unwrap();
+        handle
+            .send(Command::SetMasterInserts(vec![insert(2)]))
+            .unwrap();
         let note = |tick, velocity| NoteEvent {
             tick,
             track: 0,
@@ -1007,6 +1100,97 @@ mod tests {
             (handle.levels().track(0).unwrap().rms() - side).abs() < 1e-3,
             "the track meter is before the master fader"
         );
+    }
+
+    /// An effect that adds a fixed amount to every sample, so the order of a chain shows.
+    struct Offset(f32);
+
+    impl Processor for Offset {
+        fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+            for sample in left.iter_mut().chain(right.iter_mut()) {
+                *sample += self.0;
+            }
+        }
+    }
+
+    fn put(handle: &mut EngineHandle, slot: usize, processor: impl Processor + 'static) {
+        handle
+            .send(Command::SetSlot {
+                slot,
+                processor: Box::new(processor),
+            })
+            .unwrap();
+    }
+
+    fn insert(slot: usize) -> Insert {
+        Insert {
+            slot,
+            bypassed: false,
+        }
+    }
+
+    /// The left channel at frame 30,000: well after the first beep, before the next.
+    fn left_after_the_beep(engine: &mut Engine) -> f32 {
+        engine.render(30_001, 2)[30_000 * 2]
+    }
+
+    #[test]
+    fn inserts_run_in_order_before_the_fader() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Offset(1.0));
+        put(&mut handle, 1, Utility::new(0.5));
+        let clip = loud_clip()
+            .with_gain(1.0)
+            .with_inserts(vec![insert(0), insert(1)]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        // (1 + 1) × 0.5, then the centre pan's cos(45°). The other order would give 1.5.
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bypassed_insert_lets_the_sound_through() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Utility::new(0.0));
+        let bypassed = Insert {
+            slot: 0,
+            bypassed: true,
+        };
+        let clip = loud_clip().with_gain(1.0).with_inserts(vec![bypassed]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn master_inserts_run_on_the_whole_mix() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        put(&mut handle, 0, Utility::new(0.5));
+        let tracks = vec![loud_clip().with_gain(1.0), loud_clip().with_gain(1.0)];
+        handle.send(Command::SetTracks(tracks)).unwrap();
+        handle
+            .send(Command::SetMasterInserts(vec![insert(0)]))
+            .unwrap();
+        handle.send(Command::Play).unwrap();
+
+        // Two tracks of cos(45°) each, halved.
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_insert_in_an_empty_slot_is_skipped() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let clip = loud_clip().with_gain(1.0).with_inserts(vec![insert(5)]);
+        handle.send(Command::SetTracks(vec![clip])).unwrap();
+        handle.send(Command::Play).unwrap();
+
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((left_after_the_beep(&mut engine) - expected).abs() < 1e-6);
     }
 
     #[test]
