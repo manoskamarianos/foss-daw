@@ -4,6 +4,8 @@
 //! stored as paths, like Ableton and FL Studio do. (Copying them next to the project,
 //! "collect all", can come later.)
 
+use super::notes::{MIN_NOTE_LENGTH, MidiContent, Note, TOP_PITCH};
+use super::regions::{MIN_REGION_LENGTH, Region, TICKS_PER_BEAT, Ticks};
 use super::{Project, SourceSettings, TrackSettings, load_wav};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -14,14 +16,24 @@ use serde::{Deserialize, Serialize};
 /// The file format's version. Bump it whenever the format changes, so newer versions of
 /// the app can still read old files, and old versions refuse newer files instead of
 /// misreading them.
-const VERSION: u32 = 1;
+///
+/// - 1: tracks only.
+/// - 2: regions and their notes. Version 1 files still load, with no regions.
+const VERSION: u32 = 2;
 
 /// A whole project file.
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
     version: u32,
     tempo: f64,
+    /// The unit region and note times are saved in. Files without it are in 960ths.
+    #[serde(default = "default_ticks_per_beat")]
+    ticks_per_beat: Ticks,
     tracks: Vec<TrackFile>,
+}
+
+fn default_ticks_per_beat() -> Ticks {
+    TICKS_PER_BEAT
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +42,30 @@ struct TrackFile {
     gain: f32,
     pan: f32,
     source: SourceFile,
+    /// Only instrument tracks have any. Optional, so version 1 files still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    regions: Vec<RegionFile>,
+}
+
+/// A region and the notes it holds. Times are in ticks; IDs aren't saved, new ones are
+/// handed out on load.
+#[derive(Serialize, Deserialize)]
+struct RegionFile {
+    start: Ticks,
+    length: Ticks,
+    /// How far into its notes the region begins (see `Region::offset`).
+    #[serde(default)]
+    offset: Ticks,
+    notes: Vec<NoteFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NoteFile {
+    /// From the beginning of the region's content, like in the app.
+    start: Ticks,
+    length: Ticks,
+    pitch: u8,
+    velocity: f32,
 }
 
 /// What a track plays. Saved as e.g. `{ "type": "sine", "frequency": 220.0 }`.
@@ -67,6 +103,7 @@ struct LoadedTrack {
     gain: f32,
     pan: f32,
     source: LoadedSource,
+    regions: Vec<RegionFile>,
 }
 
 enum LoadedSource {
@@ -106,6 +143,11 @@ impl Project {
                 name: track.name.clone(),
                 gain: track.gain,
                 pan: track.pan,
+                regions: track
+                    .regions
+                    .iter()
+                    .map(|region| self.region_file(region))
+                    .collect(),
                 source: match &track.source {
                     SourceSettings::Sine { frequency } => SourceFile::Sine {
                         frequency: *frequency,
@@ -126,6 +168,7 @@ impl Project {
         let file = ProjectFile {
             version: VERSION,
             tempo: self.tempo,
+            ticks_per_beat: TICKS_PER_BEAT,
             tracks,
         };
 
@@ -213,6 +256,8 @@ impl Project {
                 pan: track.pan,
                 regions: Vec::new(),
             });
+            let index = self.tracks.len() - 1;
+            self.load_regions(index, track.regions, file.ticks_per_beat, &mut warnings);
         }
         commands.push(Command::SetTracks(self.build_tracks()));
         Ok(Loaded { commands, warnings })
@@ -274,7 +319,75 @@ impl Project {
             gain: track.gain,
             pan: track.pan,
             source,
+            regions: track.regions,
         })
+    }
+
+    /// A region as it's saved.
+    fn region_file(&self, region: &Region) -> RegionFile {
+        let notes = self
+            .contents
+            .get(&region.content)
+            .map_or(&[][..], |c| &c.notes[..]);
+        RegionFile {
+            start: region.start,
+            length: region.length,
+            offset: region.offset,
+            notes: notes
+                .iter()
+                .map(|n| NoteFile {
+                    start: n.start,
+                    length: n.length,
+                    pitch: n.pitch,
+                    velocity: n.velocity,
+                })
+                .collect(),
+        }
+    }
+
+    /// Puts saved regions on a track that was just loaded. Times are converted from the
+    /// file's ticks, and anything out of range is brought back in, so a hand-edited file
+    /// can't break the project.
+    fn load_regions(
+        &mut self,
+        track: usize,
+        regions: Vec<RegionFile>,
+        ticks_per_beat: Ticks,
+        warnings: &mut Vec<String>,
+    ) {
+        if regions.is_empty() {
+            return;
+        }
+        if !self.accepts_regions(track) {
+            let name = &self.tracks[track].name;
+            warnings.push(format!(
+                "track \"{name}\" can't hold regions; they were left out"
+            ));
+            return;
+        }
+        let ticks_per_beat = ticks_per_beat.max(1);
+        let convert = |t: Ticks| t * TICKS_PER_BEAT / ticks_per_beat;
+        for region in regions {
+            let notes = region
+                .notes
+                .into_iter()
+                .map(|n| Note {
+                    id: self.new_note_id(),
+                    start: convert(n.start).max(0),
+                    length: convert(n.length).max(MIN_NOTE_LENGTH),
+                    pitch: n.pitch.min(TOP_PITCH),
+                    velocity: n.velocity.clamp(0.0, 1.0),
+                })
+                .collect();
+            let region = Region {
+                id: self.new_region_id(),
+                start: convert(region.start).max(0),
+                length: convert(region.length).max(MIN_REGION_LENGTH),
+                offset: convert(region.offset).max(0),
+                content: self.new_content(MidiContent { notes }),
+            };
+            self.tracks[track].regions.push(region);
+        }
     }
 }
 
@@ -379,6 +492,73 @@ mod tests {
 
         assert!(error.contains("newer version"), "{error}");
         assert_eq!(project.tracks().len(), 1, "the current project was changed");
+    }
+
+    #[test]
+    fn regions_and_notes_load_back_the_same() {
+        let beat = TICKS_PER_BEAT;
+        let mut project = Project::new(48_000.0);
+        project.add_synth().unwrap();
+        let region = project.add_region(0, 4 * beat, 4 * beat).unwrap();
+        project.add_note(region, 4 * beat, beat, 60);
+        project.add_note(region, 6 * beat, 2 * beat, 67);
+        project.trim_region_start(region, 5 * beat); // gives it an offset
+        project.add_region(0, 12 * beat, beat).unwrap(); // an empty one
+
+        let path = temp_path("foss-daw-regions-test.fdaw");
+        project.save(&path).unwrap();
+        let mut loaded = Project::new(48_000.0);
+        loaded.load(&path).unwrap();
+
+        // IDs are new, so compare what the regions hold: start, length, offset, and each
+        // note's start, length and pitch.
+        type Summary = Vec<(Ticks, Ticks, Ticks, Vec<(Ticks, Ticks, u8)>)>;
+        let summary = |p: &Project| -> Summary {
+            p.tracks()[0]
+                .regions
+                .iter()
+                .map(|r| {
+                    let (_, notes) = p.region_notes(r.id).unwrap();
+                    let notes = notes.iter().map(|n| (n.start, n.length, n.pitch)).collect();
+                    (r.start, r.length, r.offset, notes)
+                })
+                .collect()
+        };
+        assert_eq!(summary(&loaded), summary(&project));
+        assert_eq!(loaded.sequence(), project.sequence(), "it plays the same");
+    }
+
+    #[test]
+    fn times_are_converted_from_the_files_ticks_per_beat() {
+        let path = temp_path("foss-daw-ppq-test.fdaw");
+        let json = r#"{ "version": 2, "tempo": 120.0, "ticks_per_beat": 480, "tracks": [
+            { "name": "Synth", "gain": 0.5, "pan": 0.0, "source": { "type": "synth" },
+              "regions": [ { "start": 480, "length": 1920, "offset": 0,
+                "notes": [ { "start": 240, "length": 240, "pitch": 60, "velocity": 0.8 } ] } ] }
+        ] }"#;
+        std::fs::write(&path, json).unwrap();
+
+        let mut project = Project::new(48_000.0);
+        project.load(&path).unwrap();
+
+        let region = &project.tracks()[0].regions[0];
+        assert_eq!((region.start, region.length), (960, 3840));
+        let (_, notes) = project.region_notes(region.id).unwrap();
+        assert_eq!((notes[0].start, notes[0].length), (480, 480));
+    }
+
+    #[test]
+    fn version_1_files_load_with_no_regions() {
+        let path = temp_path("foss-daw-v1-test.fdaw");
+        let json = r#"{ "version": 1, "tempo": 120.0, "tracks": [
+            { "name": "Synth", "gain": 0.5, "pan": 0.0, "source": { "type": "synth" } }
+        ] }"#;
+        std::fs::write(&path, json).unwrap();
+
+        let mut project = Project::new(48_000.0);
+        project.load(&path).unwrap();
+
+        assert!(project.tracks()[0].regions.is_empty());
     }
 
     #[test]

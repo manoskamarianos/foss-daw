@@ -186,11 +186,11 @@ impl Project {
         self.next_id
     }
 
-    fn new_region_id(&mut self) -> RegionId {
+    pub(super) fn new_region_id(&mut self) -> RegionId {
         RegionId(self.new_id())
     }
 
-    fn new_content(&mut self, content: MidiContent) -> ContentId {
+    pub(super) fn new_content(&mut self, content: MidiContent) -> ContentId {
         let id = ContentId(self.new_id());
         self.contents.insert(id, content);
         id

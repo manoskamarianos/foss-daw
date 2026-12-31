@@ -10,7 +10,7 @@ use super::regions::{RegionId, TICKS_PER_BEAT, Ticks};
 /// The shortest a note can be: a 64th note.
 pub const MIN_NOTE_LENGTH: Ticks = TICKS_PER_BEAT / 16;
 /// The highest MIDI note number.
-const TOP_PITCH: u8 = 127;
+pub(super) const TOP_PITCH: u8 = 127;
 /// How hard new notes are played, from 0 to 1, until there's a velocity editor.
 const DEFAULT_VELOCITY: f32 = 0.8;
 
@@ -57,7 +57,7 @@ impl Project {
         length: Ticks,
         pitch: u8,
     ) -> Option<NoteId> {
-        let id = NoteId(self.new_id());
+        let id = self.new_note_id();
         let (origin, content) = self.content_mut(region)?;
         content.notes.push(Note {
             id,
@@ -98,6 +98,10 @@ impl Project {
         if let Some((_, content)) = self.content_mut(region) {
             content.notes.retain(|n| n.id != note);
         }
+    }
+
+    pub(super) fn new_note_id(&mut self) -> NoteId {
+        NoteId(self.new_id())
     }
 
     /// A region's content, with where it begins on the timeline.
