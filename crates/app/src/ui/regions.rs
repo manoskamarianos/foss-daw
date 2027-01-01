@@ -135,7 +135,7 @@ impl DawApp {
             };
             painter.rect(
                 rect,
-                theme.sizes.rounding,
+                theme.sizes.rounding_small,
                 colors.region,
                 stroke,
                 egui::StrokeKind::Inside,

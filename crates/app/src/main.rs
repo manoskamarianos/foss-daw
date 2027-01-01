@@ -224,6 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let theme = match arg_value("--theme") {
+        Some(name) if name == "dark" => Theme::dark(),
         Some(path) => Theme::from_json(&std::fs::read_to_string(&path)?)?,
         None => Theme::default(),
     };

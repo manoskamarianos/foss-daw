@@ -47,7 +47,7 @@ pub fn fader(ui: &mut Ui, gain: &mut f32) -> Response {
             Rect::from_center_size(pos2(rect.center().x, level_y), vec2(rect.width(), 10.0));
         painter.rect(
             handle,
-            sizes.rounding,
+            sizes.rounding_small,
             anim::mix(colors.surface_hover, colors.text_dim, hover),
             Stroke::new(1.0, colors.border),
             StrokeKind::Inside,

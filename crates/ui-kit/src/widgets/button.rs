@@ -38,7 +38,7 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>) -> Response {
         if pressed {
             fill = anim::mix(fill, colors.accent, 0.4);
         }
-        let text_color = anim::mix(colors.text, colors.background, lit);
+        let text_color = anim::mix(colors.text, colors.text_on_accent, lit);
         ui.painter().rect(
             rect,
             sizes.rounding,
