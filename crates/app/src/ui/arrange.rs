@@ -6,11 +6,13 @@
 
 use super::regions::snap;
 use super::{BEATS_PER_BAR, DawApp};
-use crate::project::{TICKS_PER_BEAT, Ticks};
+use crate::project::{RegionKind, TICKS_PER_BEAT, Ticks};
 use eframe::egui::{
     self, Align, Align2, FontId, Layout, Painter, Rect, Sense, Stroke, Ui, UiBuilder,
 };
-use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
+use foss_daw_ui_kit::gradient::hex;
+use foss_daw_ui_kit::widgets::{self as w, Icon};
+use foss_daw_ui_kit::{Theme, TimelineView, fonts};
 
 /// The closest grid lines may get, in pixels, before the grid gets coarser.
 pub(super) const MIN_LINE_GAP: f32 = 8.0;
@@ -135,7 +137,7 @@ impl DawApp {
         }
     }
 
-    /// One track's row. Adds its lane to `rows`; returns true if its remove button was clicked.
+    /// One track's row. Adds its lane to `rows`; returns true if "Remove track" was picked.
     fn track_row(&mut self, ui: &mut Ui, index: usize, rows: &mut Vec<(usize, Rect)>) -> bool {
         let theme = Theme::get(ui.ctx());
         let (colors, sizes) = (&theme.colors, &theme.sizes);
@@ -145,12 +147,12 @@ impl DawApp {
         );
         ui.painter().hline(
             row.x_range(),
-            row.bottom(),
-            Stroke::new(1.0, colors.grid_bar),
+            row.bottom() - 0.5,
+            Stroke::new(1.0, colors.border),
         );
         let header = Rect::from_x_y_ranges(
             row.left()..=row.left() + sizes.track_header_width,
-            row.y_range(),
+            row.top()..=row.bottom() - 1.0,
         );
         ui.painter().vline(
             header.right(),
@@ -161,32 +163,119 @@ impl DawApp {
         let lane = Rect::from_x_y_ranges(header.right()..=row.right(), row.y_range());
         rows.push((index, lane));
         self.lane(ui, index, lane);
+        self.track_header(ui, index, header)
+    }
 
+    /// A track's header, as in the design: a strip in the track's colour with its kind's
+    /// icon, the name with M and S under it, and the volume knob. Click to select the
+    /// track; right-click for more. Returns true if "Remove track" was picked.
+    fn track_header(&mut self, ui: &mut Ui, index: usize, header: Rect) -> bool {
+        let theme = Theme::get(ui.ctx());
+        let colors = &theme.colors;
+        let selected = self.selected_track == Some(index);
         let track = &self.project.tracks()[index];
-        let name = format!("{}. {}", index + 1, track.name);
+        let (name, color, is_audio) = (
+            track.name.clone(),
+            colors.tracks[usize::from(track.color) % colors.tracks.len()],
+            self.project.region_kind(index) == Some(RegionKind::Audio),
+        );
+        let has_editor = self.project.has_editor(index);
+
+        // The whole header first, so the buttons on it get their own clicks.
+        let response = ui.interact(
+            header,
+            ui.scope_id().with(("header", index)),
+            Sense::click(),
+        );
+        if response.clicked() {
+            self.selected_track = Some(index);
+        }
         let mut remove = false;
-
-        let inside = UiBuilder::new()
-            .max_rect(header.shrink2(egui::vec2(sizes.spacing * 1.5, 0.0)))
-            .layout(Layout::left_to_right(Align::Center));
-        ui.scope_builder(inside, |ui| {
-            w::name_label(ui, &name, 100.0).on_hover_text(&name);
-
-            self.mute_solo_buttons(ui, index);
-            self.volume_knob(ui, index);
-            self.pan_knob(ui, index);
-            if self.project.has_editor(index) {
-                let mut open = self.project.is_editor_open(index);
-                if w::toggle(ui, &mut open, "Editor").changed() {
-                    let result = self.project.toggle_editor(index);
-                    self.error = result.err();
-                }
+        response.context_menu(|ui| {
+            ui.set_min_width(180.0);
+            if w::menu_item(ui, "Open editor", None, has_editor).clicked() {
+                self.toggle_editor(index);
+                ui.close();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                remove = w::button(ui, "×").on_hover_text("Remove track").clicked();
-            });
+            if w::menu_item(ui, "Remove track", None, true).clicked() {
+                remove = true;
+                ui.close();
+            }
         });
+
+        let painter = ui.painter();
+        let fill = if selected {
+            colors.surface
+        } else {
+            colors.panel
+        };
+        painter.rect_filled(header, 0.0, fill);
+
+        // The colour strip, with the kind's icon. Clicking it opens the instrument.
+        let strip = Rect::from_x_y_ranges(header.left()..=header.left() + 20.0, header.y_range());
+        painter.rect_filled(strip, 0.0, color);
+        let (icon, kind) = if is_audio {
+            (Icon::AudioTrack, "Audio track")
+        } else {
+            (Icon::MidiTrack, "MIDI track")
+        };
+        w::paint_icon(painter, icon, strip.center(), 14.0, hex(0x15181C));
+        let strip_response =
+            ui.interact(strip, ui.scope_id().with(("strip", index)), Sense::click());
+        if has_editor {
+            let strip_response = strip_response
+                .on_hover_text("Open the instrument's window")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if strip_response.clicked() {
+                self.toggle_editor(index);
+            }
+        } else {
+            strip_response.on_hover_text(kind);
+        }
+
+        // The name, with M and S under it.
+        let knob_size = 36.0;
+        let right = header.right() - 10.0;
+        let text_left = strip.right() + 10.0;
+        let column = Rect::from_x_y_ranges(
+            text_left..=right - knob_size - 10.0,
+            header.center().y - 22.5..=header.center().y + 22.5,
+        );
+        let mut inside = ui.new_child(
+            UiBuilder::new()
+                .max_rect(column)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        inside.spacing_mut().item_spacing = egui::vec2(3.0, 5.0);
+        let font = if selected {
+            fonts::strong(13.0)
+        } else {
+            fonts::body(13.0)
+        };
+        inside.add(
+            egui::Label::new(egui::RichText::new(&name).font(font).color(colors.text))
+                .truncate()
+                .selectable(false),
+        );
+        inside.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            self.mute_solo_buttons(ui, index, 23.0);
+        });
+
+        // The volume knob, on the right.
+        let knob = Rect::from_center_size(
+            egui::pos2(right - knob_size / 2.0, header.center().y),
+            egui::Vec2::splat(knob_size),
+        );
+        let mut knob_ui = ui.new_child(UiBuilder::new().max_rect(knob));
+        self.volume_knob(&mut knob_ui, index, knob_size);
         remove
+    }
+
+    /// Opens or closes a track's plugin window.
+    fn toggle_editor(&mut self, index: usize) {
+        let result = self.project.toggle_editor(index);
+        self.error = result.err();
     }
 }
 

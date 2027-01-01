@@ -8,7 +8,9 @@ use super::notes::{MIN_NOTE_LENGTH, MidiContent, Note, TOP_PITCH};
 use super::regions::{
     AudioContent, AudioSpan, MIN_REGION_LENGTH, Region, RegionKind, TICKS_PER_BEAT, Ticks,
 };
-use super::{Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings};
+use super::{
+    Chain, EffectSettings, InsertSettings, Project, SourceSettings, TRACK_COLORS, TrackSettings,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use foss_daw_engine::{Command, Processor, Synth, Utility};
@@ -77,6 +79,9 @@ struct TrackFile {
     /// The track's effects, in order. Optional, so files without them still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserts: Vec<InsertFile>,
+    /// Which track colour it has. Optional: older files get them in turn.
+    #[serde(default)]
+    color: Option<u8>,
     /// Only instrument tracks have any. Optional, so version 1 files still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     regions: Vec<RegionFile>,
@@ -201,6 +206,7 @@ pub struct Loaded {
 /// A track read from a file, with everything loaded but no slot assigned yet.
 struct LoadedTrack {
     name: String,
+    color: Option<u8>,
     gain: f32,
     pan: f32,
     muted: bool,
@@ -245,6 +251,7 @@ impl Project {
             .iter()
             .map(|track| TrackFile {
                 name: track.name.clone(),
+                color: Some(track.color),
                 gain: track.gain,
                 pan: track.pan,
                 muted: track.muted,
@@ -411,8 +418,13 @@ impl Project {
                     SourceSettings::Plugin { slot, path, id }
                 }
             };
+            let color = track
+                .color
+                .map_or(self.tracks.len() % TRACK_COLORS, usize::from)
+                % TRACK_COLORS;
             self.tracks.push(TrackSettings {
                 name: track.name,
+                color: color as u8,
                 source,
                 gain: track.gain,
                 pan: track.pan,
@@ -467,6 +479,7 @@ impl Project {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(LoadedTrack {
             name: track.name,
+            color: track.color,
             gain: track.gain,
             pan: track.pan,
             muted: track.muted,
@@ -745,6 +758,28 @@ mod tests {
         assert_eq!(project.tempo(), 120.0);
         assert!(!project.can_undo(), "a new project has nothing to undo");
         assert!(!project.has_unsaved_changes());
+    }
+
+    #[test]
+    fn track_colours_go_round_and_are_saved() {
+        let mut project = Project::new(48_000.0);
+        for _ in 0..9 {
+            project.add_audio_track();
+        }
+        let colours: Vec<u8> = project.tracks().iter().map(|t| t.color).collect();
+        assert_eq!(
+            colours,
+            [0, 1, 2, 3, 4, 5, 6, 7, 0],
+            "the ninth starts over"
+        );
+
+        let path = temp_path("colours.fdaw");
+        project.save(&path).unwrap();
+        let mut loaded = Project::new(48_000.0);
+        loaded.load(&path).unwrap();
+        let back: Vec<u8> = loaded.tracks().iter().map(|t| t.color).collect();
+        assert_eq!(back, colours);
+        let _ = std::fs::remove_file(path);
     }
 
     fn temp_path(name: &str) -> String {

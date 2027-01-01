@@ -30,9 +30,10 @@ pub enum Tone {
     Signal,
 }
 
-/// A small square toggle with a letter, like a track's M and S.
-pub fn small_toggle(ui: &mut Ui, on: &mut bool, text: &str, tone: Tone) -> Response {
-    flip(draw(ui, text, Some(*on), Style::Small(tone)), on)
+/// A small square toggle with a letter, like a track's M and S, `size` pixels square: 26
+/// in the mixer, 23 in track headers.
+pub fn small_toggle(ui: &mut Ui, on: &mut bool, text: &str, tone: Tone, size: f32) -> Response {
+    flip(draw(ui, text, Some(*on), Style::Small(tone, size)), on)
 }
 
 fn flip(mut response: Response, on: &mut bool) -> Response {
@@ -43,20 +44,23 @@ fn flip(mut response: Response, on: &mut bool) -> Response {
     response
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Style {
     Primary,
     Secondary,
-    Small(Tone),
+    Small(Tone, f32),
 }
 
 /// Shared by all of them: `on` is `None` for a plain button.
 fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
     let theme = Theme::get(ui.ctx());
     let (colors, sizes) = (&theme.colors, &theme.sizes);
-    let small = matches!(style, Style::Small(_));
-    let font = if small {
-        fonts::strong(12.0)
+    let small = match style {
+        Style::Small(_, size) => Some(size),
+        _ => None,
+    };
+    let font = if let Some(size) = small {
+        fonts::strong((size * 0.46).round())
     } else {
         fonts::body(sizes.text_size)
     };
@@ -64,8 +68,8 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
         .painter()
         // No colour of its own, so the one it's drawn with below (lit, dimmed) is used.
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let size = if small {
-        vec2((galley.size().x + 10.0).max(26.0), 26.0)
+    let size = if let Some(size) = small {
+        vec2((galley.size().x + 10.0).max(size), size)
     } else {
         let padding = sizes.control_height * 0.5;
         vec2(galley.size().x + padding * 2.0, sizes.control_height)
@@ -82,11 +86,11 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
     let (base, base_ink) = match style {
         Style::Primary => (colors.text, colors.surface_hover),
         Style::Secondary => (colors.surface, colors.text),
-        Style::Small(_) => (colors.surface, colors.text_dim),
+        Style::Small(..) => (colors.surface, colors.text_dim),
     };
     let (lit_fill, lit_ink) = match style {
-        Style::Small(Tone::Mute) => (colors.mute, colors.text),
-        Style::Small(Tone::Signal) => (colors.error, colors.text_on_accent),
+        Style::Small(Tone::Mute, _) => (colors.mute, colors.text),
+        Style::Small(Tone::Signal, _) => (colors.error, colors.text_on_accent),
         _ => (colors.accent, colors.text_on_accent),
     };
     let mut fill = match style {
@@ -109,7 +113,7 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
         border = Color32::TRANSPARENT;
     }
 
-    let rounding = if small { 5.0 } else { sizes.rounding };
+    let rounding = if small.is_some() { 5.0 } else { sizes.rounding };
     ui.painter().rect(
         rect,
         rounding,

@@ -16,6 +16,10 @@ pub enum Icon {
     Metronome,
     Follow,
     Keys,
+    /// A waveform: an audio track.
+    AudioTrack,
+    /// A small keyboard: a MIDI (instrument) track.
+    MidiTrack,
 }
 
 /// Draws `icon` in a square of `size` pixels centred on `center`.
@@ -93,6 +97,26 @@ pub fn paint_icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color:
             line(&[(4.0, 2.5), (4.0, 13.5)]);
             line(&[(7.0, 8.0), (13.0, 8.0)]);
             line(&[(10.5, 5.5), (13.0, 8.0), (10.5, 10.5)]);
+        }
+        Icon::AudioTrack => {
+            for (x, half) in [(2.0, 0.0), (5.0, 3.0), (8.0, 6.0), (11.0, 3.0), (14.0, 0.0)] {
+                if half == 0.0 {
+                    painter.circle_filled(p(x, 8.0), 0.8 * scale, color);
+                } else {
+                    line(&[(x, 8.0 - half), (x, 8.0 + half)]);
+                }
+            }
+        }
+        Icon::MidiTrack => {
+            line(&[
+                (2.5, 3.5),
+                (13.5, 3.5),
+                (13.5, 12.5),
+                (2.5, 12.5),
+                (2.5, 3.5),
+            ]);
+            line(&[(6.0, 3.5), (6.0, 8.5)]);
+            line(&[(10.0, 3.5), (10.0, 8.5)]);
         }
         Icon::Keys => {
             line(&[

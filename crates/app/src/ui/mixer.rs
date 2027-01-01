@@ -35,7 +35,7 @@ impl DawApp {
                         let name = format!("{}. {}", index + 1, self.project.tracks()[index].name);
                         strip(ui, &name, |ui| {
                             self.insert_list(ui, Chain::Track(index), rows);
-                            self.mute_solo_buttons(ui, index);
+                            self.mute_solo_buttons(ui, index, 26.0);
                             self.pan_knob(ui, index);
                             let mut gain = self.project.tracks()[index].gain;
                             let meter = self.meters.get_mut(index);
@@ -135,18 +135,18 @@ Click: bypass. Right-click: editor, remove"
     }
 
     /// A track's Mute and Solo buttons. Solos add up; Ctrl+click solos only this track.
-    pub(super) fn mute_solo_buttons(&mut self, ui: &mut Ui, index: usize) {
+    pub(super) fn mute_solo_buttons(&mut self, ui: &mut Ui, index: usize, size: f32) {
         let track = &self.project.tracks()[index];
         let (mut muted, mut soloed) = (track.muted, track.soloed);
         ui.horizontal(|ui| {
-            if w::small_toggle(ui, &mut muted, "M", w::Tone::Mute)
+            if w::small_toggle(ui, &mut muted, "M", w::Tone::Mute, size)
                 .on_hover_text("Mute")
                 .changed()
             {
                 let command = self.project.set_mute(index, muted);
                 self.send(command);
             }
-            let solo = w::small_toggle(ui, &mut soloed, "S", w::Tone::Accent)
+            let solo = w::small_toggle(ui, &mut soloed, "S", w::Tone::Accent, size)
                 .on_hover_text("Solo (Ctrl+click: solo only this track)");
             if solo.changed() {
                 let exclusive = ui.input(|i| i.modifiers.command);
@@ -159,11 +159,17 @@ Click: bypass. Right-click: editor, remove"
     }
 
     /// A small volume knob, on the same scale as the faders.
-    pub(super) fn volume_knob(&mut self, ui: &mut Ui, index: usize) {
+    pub(super) fn volume_knob(&mut self, ui: &mut Ui, index: usize, diameter: f32) {
         let gain = self.project.tracks()[index].gain;
         let mut position = gain_to_position(gain);
-        let knob = w::knob(ui, &mut position, 0.0..=1.0, gain_to_position(1.0))
-            .on_hover_text(format!("Volume {}", db_text(gain)));
+        let knob = w::knob_sized(
+            ui,
+            &mut position,
+            0.0..=1.0,
+            gain_to_position(1.0),
+            diameter,
+        )
+        .on_hover_text(format!("Volume {}", db_text(gain)));
         if knob.changed() {
             let command = self.project.set_gain(index, position_to_gain(position));
             self.send(command);

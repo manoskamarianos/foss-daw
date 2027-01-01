@@ -22,9 +22,21 @@ const CAP: [Stop; 5] = [
 /// from the middle. Drag up/down (or left/right) to turn, Shift for fine control,
 /// double-click to reset to `default`.
 pub fn knob(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, default: f32) -> Response {
+    let diameter = Theme::get(ui.ctx()).sizes.knob_diameter;
+    knob_sized(ui, value, range, default, diameter)
+}
+
+/// A [`knob`] `diameter` pixels across, like the small ones in track headers.
+pub fn knob_sized(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default: f32,
+    diameter: f32,
+) -> Response {
     let theme = Theme::get(ui.ctx());
-    let (colors, sizes) = (&theme.colors, &theme.sizes);
-    let size = Vec2::splat(sizes.knob_diameter);
+    let colors = &theme.colors;
+    let size = Vec2::splat(diameter);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     drag_value(ui, &mut response, value, &range, default, 200.0);
     if !ui.is_rect_visible(rect) {
@@ -34,7 +46,7 @@ pub fn knob(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, default: f
     let hover = anim::fade(ui, response.id.with("hover"), response.hovered());
     let center = rect.center();
     // The design's knob is drawn on a 44-unit square.
-    let unit = sizes.knob_diameter / 44.0;
+    let unit = diameter / 44.0;
     let painter = ui.painter();
 
     // Which part of the sweep is lit: from the start, or from zero when the range has one.

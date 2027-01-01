@@ -49,6 +49,9 @@ impl SourceSettings {
     }
 }
 
+/// How many track colours there are to go round: the theme's palette has 8.
+pub const TRACK_COLORS: usize = 8;
+
 /// The app's own copy of each track.
 #[derive(Clone, PartialEq)]
 pub struct TrackSettings {
@@ -62,6 +65,8 @@ pub struct TrackSettings {
     pub soloed: bool,
     /// Effects on the track's sound, in order, before the fader.
     pub inserts: Vec<InsertSettings>,
+    /// Which of the theme's track colours it has, counting from 0.
+    pub color: u8,
     /// The regions on this track's timeline, bottom to top: later ones play over earlier ones.
     pub regions: Vec<Region>,
 }
@@ -193,9 +198,16 @@ impl Project {
         Command::SetTempo(bpm)
     }
 
+    /// The colour for a new track: the next one along, so neighbours differ.
+    fn next_color(&self) -> u8 {
+        (self.tracks.len() % TRACK_COLORS) as u8
+    }
+
     pub fn add_sine(&mut self, frequency: f32) -> Command {
+        let color = self.next_color();
         self.tracks.push(TrackSettings {
             name: format!("Sine {frequency} Hz"),
+            color,
             source: SourceSettings::Sine { frequency },
             gain: 0.2,
             pan: 0.0,
@@ -227,8 +239,10 @@ impl Project {
             .iter()
             .filter(|t| t.source == SourceSettings::Audio)
             .count();
+        let color = self.next_color();
         self.tracks.push(TrackSettings {
             name: format!("Audio {number}"),
+            color,
             source: SourceSettings::Audio,
             gain: 1.0,
             pan: 0.0,
@@ -486,9 +500,11 @@ impl Project {
         processor: Box<dyn Processor>,
         gain: f32,
     ) -> Vec<Command> {
+        let color = self.next_color();
         let slot = source.slot().expect("a slot track always has a slot");
         self.tracks.push(TrackSettings {
             name,
+            color,
             source,
             gain,
             pan: 0.0,
