@@ -344,7 +344,10 @@ impl eframe::App for DawApp {
         self.finish_edit(ui);
         self.save_layout(ui);
 
-        let meters_moving = self.layout.shows(layout::PanelKind::Mixer) && self.meters_active();
+        // Meters are in the mixer, and in the arrange view's track headers.
+        let meters_shown = self.layout.shows(layout::PanelKind::Mixer)
+            || self.layout.shows(layout::PanelKind::Arrange);
+        let meters_moving = meters_shown && self.meters_active();
         if self.playing || meters_moving {
             ui.ctx().request_repaint();
         } else if self.project.any_editor_open() {

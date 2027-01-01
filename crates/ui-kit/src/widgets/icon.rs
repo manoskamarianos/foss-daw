@@ -16,6 +16,12 @@ pub enum Icon {
     Metronome,
     Follow,
     Keys,
+    /// A plus sign, for adding.
+    Plus,
+    /// A waveform: an audio track.
+    AudioTrack,
+    /// A small keyboard: a MIDI (instrument) track.
+    MidiTrack,
 }
 
 /// Draws `icon` in a square of `size` pixels centred on `center`.
@@ -93,6 +99,30 @@ pub fn paint_icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color:
             line(&[(4.0, 2.5), (4.0, 13.5)]);
             line(&[(7.0, 8.0), (13.0, 8.0)]);
             line(&[(10.5, 5.5), (13.0, 8.0), (10.5, 10.5)]);
+        }
+        Icon::Plus => {
+            line(&[(8.0, 2.7), (8.0, 13.3)]);
+            line(&[(2.7, 8.0), (13.3, 8.0)]);
+        }
+        Icon::AudioTrack => {
+            for (x, half) in [(2.0, 0.0), (5.0, 3.0), (8.0, 6.0), (11.0, 3.0), (14.0, 0.0)] {
+                if half == 0.0 {
+                    painter.circle_filled(p(x, 8.0), 0.8 * scale, color);
+                } else {
+                    line(&[(x, 8.0 - half), (x, 8.0 + half)]);
+                }
+            }
+        }
+        Icon::MidiTrack => {
+            line(&[
+                (2.5, 3.5),
+                (13.5, 3.5),
+                (13.5, 12.5),
+                (2.5, 12.5),
+                (2.5, 3.5),
+            ]);
+            line(&[(6.0, 3.5), (6.0, 8.5)]);
+            line(&[(10.0, 3.5), (10.0, 8.5)]);
         }
         Icon::Keys => {
             line(&[
@@ -251,4 +281,46 @@ pub fn segmented(ui: &mut Ui, labels: &[String], chosen: usize) -> Vec<Response>
             response
         })
         .collect()
+}
+
+/// A small raised button with an icon and a word, like the design's "+ Track".
+pub fn labelled_button(ui: &mut Ui, icon: Icon, text: &str) -> Response {
+    let theme = Theme::get(ui.ctx());
+    let colors = &theme.colors;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        crate::fonts::body(12.0),
+        Color32::PLACEHOLDER,
+    );
+    let size = vec2(7.0 + 12.0 + 5.0 + galley.size().x + 10.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hover = anim::fade(ui, response.id.with("hover"), response.hovered());
+    let mut fill = anim::mix(colors.surface, colors.surface_hover, hover);
+    if response.is_pointer_button_down_on() {
+        fill = anim::mix(fill, colors.well, 0.5);
+    }
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        7.0,
+        fill,
+        Stroke::new(1.0, colors.border),
+        egui::StrokeKind::Inside,
+    );
+    paint_icon(
+        painter,
+        icon,
+        pos2(rect.left() + 7.0 + 6.0, rect.center().y),
+        12.0,
+        colors.text,
+    );
+    let text_pos = pos2(
+        rect.left() + 7.0 + 12.0 + 5.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(text_pos, galley, colors.text);
+    response
 }

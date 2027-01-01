@@ -11,7 +11,7 @@
 use super::DawApp;
 use super::arrange::{draw_grid, draw_ruler};
 use super::regions::{Part, beats, grid_ticks, part_at, snap};
-use crate::project::{NoteId, RegionId, Ticks};
+use crate::project::{NoteId, RegionId, Snap, Ticks};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, Ui};
 use foss_daw_engine::Command;
 use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
@@ -252,7 +252,13 @@ impl DawApp {
             if background.double_clicked()
                 && let Some(pos) = background.interact_pointer_pos()
             {
-                let start = snap(&roll.view, roll.view.beat_at(pos.x, left), f64::floor, free);
+                let start = snap(
+                    &roll.view,
+                    roll.view.beat_at(pos.x, left),
+                    f64::floor,
+                    free,
+                    Snap::Adaptive,
+                );
                 let length = grid_ticks(&roll.view) as Ticks;
                 let pitch = pitch_at(pos.y).clamp(0, PITCHES as i32 - 1) as u8;
                 roll.selected = self.project.add_note(roll.region, start, length, pitch);
@@ -346,17 +352,35 @@ impl DawApp {
         let (region, note) = (roll.region, drag.note);
         match drag.part {
             Part::Body => {
-                let start = snap(&roll.view, beats(drag.start) + moved, f64::round, free);
+                let start = snap(
+                    &roll.view,
+                    beats(drag.start) + moved,
+                    f64::round,
+                    free,
+                    Snap::Adaptive,
+                );
                 let pitch = (drag.pitch as i32 + pitch_at(pos.y) - drag.grab_pitch)
                     .clamp(0, PITCHES as i32 - 1) as u8;
                 self.project.move_note(region, note, start, pitch);
             }
             Part::LeftEdge => {
-                let start = snap(&roll.view, beats(drag.start) + moved, f64::round, free);
+                let start = snap(
+                    &roll.view,
+                    beats(drag.start) + moved,
+                    f64::round,
+                    free,
+                    Snap::Adaptive,
+                );
                 self.project.trim_note_start(region, note, start);
             }
             Part::RightEdge => {
-                let end = snap(&roll.view, beats(drag.end) + moved, f64::round, free);
+                let end = snap(
+                    &roll.view,
+                    beats(drag.end) + moved,
+                    f64::round,
+                    free,
+                    Snap::Adaptive,
+                );
                 self.project.trim_note_end(region, note, end);
             }
         }

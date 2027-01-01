@@ -49,6 +49,57 @@ impl SourceSettings {
     }
 }
 
+/// What clips snap to in the arrange view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Snap {
+    /// The grid lines on screen: finer as you zoom in.
+    #[default]
+    Adaptive,
+    Bar,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    Off,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 6] = [
+        Snap::Adaptive,
+        Snap::Bar,
+        Snap::Quarter,
+        Snap::Eighth,
+        Snap::Sixteenth,
+        Snap::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Snap::Adaptive => "Adaptive",
+            Snap::Bar => "1 bar",
+            Snap::Quarter => "1/4",
+            Snap::Eighth => "1/8",
+            Snap::Sixteenth => "1/16",
+            Snap::Off => "Off",
+        }
+    }
+
+    /// How far apart the snap points are, for the fixed ones. 4/4 for now.
+    pub fn ticks(self) -> Option<Ticks> {
+        let beat = TICKS_PER_BEAT;
+        match self {
+            Snap::Bar => Some(beat * 4),
+            Snap::Quarter => Some(beat),
+            Snap::Eighth => Some(beat / 2),
+            Snap::Sixteenth => Some(beat / 4),
+            Snap::Adaptive | Snap::Off => None,
+        }
+    }
+}
+
+/// How many track colours there are to go round: the theme's palette has 8.
+pub const TRACK_COLORS: usize = 8;
+
 /// The app's own copy of each track.
 #[derive(Clone, PartialEq)]
 pub struct TrackSettings {
@@ -62,6 +113,8 @@ pub struct TrackSettings {
     pub soloed: bool,
     /// Effects on the track's sound, in order, before the fader.
     pub inserts: Vec<InsertSettings>,
+    /// Which of the theme's track colours it has, counting from 0.
+    pub color: u8,
     /// The regions on this track's timeline, bottom to top: later ones play over earlier ones.
     pub regions: Vec<Region>,
 }
@@ -73,6 +126,8 @@ pub struct Project {
     master_gain: f32,
     /// Whether the metronome clicks while playing.
     metronome: bool,
+    /// What clips snap to in the arrange view. Saved, but not an undo step.
+    snap: Snap,
     /// The stretch to loop, in ticks, kept even while looping is off.
     loop_range: Option<(Ticks, Ticks)>,
     looping: bool,
@@ -107,6 +162,7 @@ impl Project {
             tempo: 120.0,
             master_gain: 1.0,
             metronome: false,
+            snap: Snap::default(),
             loop_range: None,
             looping: false,
             master_inserts: Vec::new(),
@@ -138,6 +194,14 @@ impl Project {
     }
 
     // Each change updates the project and returns the commands for the engine.
+
+    pub fn snap(&self) -> Snap {
+        self.snap
+    }
+
+    pub fn set_snap(&mut self, snap: Snap) {
+        self.snap = snap;
+    }
 
     pub fn metronome(&self) -> bool {
         self.metronome
@@ -193,9 +257,16 @@ impl Project {
         Command::SetTempo(bpm)
     }
 
+    /// The colour for a new track: the next one along, so neighbours differ.
+    fn next_color(&self) -> u8 {
+        (self.tracks.len() % TRACK_COLORS) as u8
+    }
+
     pub fn add_sine(&mut self, frequency: f32) -> Command {
+        let color = self.next_color();
         self.tracks.push(TrackSettings {
             name: format!("Sine {frequency} Hz"),
+            color,
             source: SourceSettings::Sine { frequency },
             gain: 0.2,
             pan: 0.0,
@@ -227,8 +298,10 @@ impl Project {
             .iter()
             .filter(|t| t.source == SourceSettings::Audio)
             .count();
+        let color = self.next_color();
         self.tracks.push(TrackSettings {
             name: format!("Audio {number}"),
+            color,
             source: SourceSettings::Audio,
             gain: 1.0,
             pan: 0.0,
@@ -259,7 +332,7 @@ impl Project {
         let slot = self.take_slot()?;
         let synth = Box::new(Synth::new(self.sample_rate));
         Ok(self.add_slot_track(
-            "Synth".to_string(),
+            "MIDI".to_string(),
             SourceSettings::Synth { slot },
             synth,
             0.5,
@@ -486,9 +559,11 @@ impl Project {
         processor: Box<dyn Processor>,
         gain: f32,
     ) -> Vec<Command> {
+        let color = self.next_color();
         let slot = source.slot().expect("a slot track always has a slot");
         self.tracks.push(TrackSettings {
             name,
+            color,
             source,
             gain,
             pan: 0.0,

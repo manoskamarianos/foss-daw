@@ -7,14 +7,22 @@
 //! - Drag an edge: trim. Right-click: split or delete. Delete / Backspace: delete.
 //! - Everything snaps to the grid you see; hold Alt to place freely.
 
+use super::commands::Action;
 use super::piano_roll::PianoRoll;
 use super::{BEATS_PER_BAR, DawApp, arrange::MIN_LINE_GAP};
-use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, TICKS_PER_BEAT, Ticks};
-use eframe::egui::{self, Align2, CursorIcon, FontId, Painter, Rect, Sense, Stroke, Ui};
-use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
+use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, Snap, TICKS_PER_BEAT, Ticks};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Painter, Rect, Sense, Stroke, Ui};
+use foss_daw_ui_kit::{Theme, TimelineView, fonts, widgets as w};
 
 /// How close to a region's edge (in pixels) a drag trims instead of moving.
 const EDGE: f32 = 6.0;
+
+/// The clips' corners, as in the design.
+const CLIP_RADIUS: f32 = 5.0;
+/// The thin row along a clip's top that holds its name.
+const NAME_ROW: f32 = 16.0;
+/// The dark ink on clips, the same on every track colour and in every theme.
+const CLIP_INK: Color32 = Color32::from_rgb(0x15, 0x18, 0x1C);
 
 /// A region being dragged: what's being changed, and how things were when it started.
 #[derive(Clone, Copy)]
@@ -64,8 +72,12 @@ impl DawApp {
 
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         if self.selected_track == Some(track) {
-            painter.rect_filled(lane, 0.0, colors.accent.gamma_multiply(0.08));
+            painter.rect_filled(lane, 0.0, Color32::WHITE.gamma_multiply(0.24));
         }
+        let track_color = {
+            let index = usize::from(self.project.tracks()[track].color);
+            colors.tracks[index % colors.tracks.len()]
+        };
         let regions = self.project.tracks()[track].regions.clone();
         for region in regions {
             let x_range = self.timeline.x_of(beats(region.start), left)
@@ -116,42 +128,44 @@ impl DawApp {
                     self.split_at = self.snap(self.timeline.beat_at(pos.x, left), f64::round);
                 }
             }
+            let delete_keys = self.keymap.keys_for(Action::Delete, ui.ctx());
             response.context_menu(|ui| {
-                if w::button(ui, "Split here").clicked() {
+                ui.set_width(180.0);
+                if w::menu_item(ui, "Split here", None, true).clicked() {
                     self.project.split_region(region.id, self.split_at);
                     ui.close();
                 }
-                if w::button(ui, "Delete").clicked() {
+                if w::menu_item(ui, "Delete", delete_keys.as_deref(), true).clicked() {
                     self.project.delete_region(region.id);
                     ui.close();
                 }
             });
 
+            // As in the design: the track's colour, the name in a thin row along the top, and
+            // the sound (or notes) under it in dark ink. Selected, it gets a dark outline.
             let selected = self.selected == Some(region.id);
-            let stroke = if selected {
-                Stroke::new(2.0, colors.text)
-            } else {
-                Stroke::new(1.0, colors.border)
-            };
-            painter.rect(
-                rect,
-                theme.sizes.rounding_small,
-                colors.region,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            painter
-                .with_clip_rect(rect.intersect(painter.clip_rect()))
-                .text(
-                    rect.left_top() + egui::vec2(6.0, 4.0),
-                    Align2::LEFT_TOP,
-                    self.region_name(&region),
-                    FontId::proportional(theme.sizes.text_size * 0.9),
-                    colors.text,
+            painter.rect_filled(rect, CLIP_RADIUS, track_color);
+            if selected {
+                painter.rect_stroke(
+                    rect,
+                    CLIP_RADIUS,
+                    Stroke::new(2.0, colors.text),
+                    egui::StrokeKind::Outside,
                 );
+            }
+            let on_clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+            on_clip.text(
+                rect.left_top() + egui::vec2(6.0, 1.0 + NAME_ROW / 2.0),
+                Align2::LEFT_CENTER,
+                self.region_name(&region),
+                fonts::body(11.0),
+                CLIP_INK,
+            );
+            let body = Rect::from_min_max(rect.left_top() + egui::vec2(0.0, NAME_ROW), rect.max);
+            let ink = CLIP_INK.gamma_multiply(0.8);
             match self.project.audio_content(&region) {
-                Some(content) => self.draw_waveform(&painter, &region, content, rect, left, &theme),
-                None => self.draw_note_preview(&painter, region.id, rect, left, &theme),
+                Some(content) => self.draw_waveform(&painter, &region, content, body, left, ink),
+                None => self.draw_note_preview(&painter, region.id, body, left, ink),
             }
         }
     }
@@ -230,16 +244,13 @@ impl DawApp {
         content: &AudioContent,
         rect: Rect,
         left: f32,
-        theme: &Theme,
+        ink: Color32,
     ) {
         let Some(span) = region.audio else {
             return;
         };
-        // Below the name, with a little room at the edges.
-        let inner = Rect::from_min_max(
-            rect.left_top() + egui::vec2(0.0, 18.0),
-            rect.right_bottom() - egui::vec2(0.0, 3.0),
-        );
+        // A little room at the bottom, as in the design.
+        let inner = Rect::from_min_max(rect.min, rect.right_bottom() - egui::vec2(0.0, 3.0));
         let on_region = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
         let visible = on_region.clip_rect();
         let frames_per_beat = self.project.sample_rate() as f64 * 60.0 / self.project.tempo();
@@ -250,7 +261,7 @@ impl DawApp {
         };
         let end = span.offset + span.length;
         let (middle, half) = (inner.center().y, inner.height() / 2.0);
-        let stroke = Stroke::new(1.0, theme.colors.note);
+        let stroke = Stroke::new(1.0, ink);
         let mut x = visible.left().floor();
         while x < visible.right() {
             let (from, to) = (frame_at(x).max(span.offset), frame_at(x + 1.0).min(end));
@@ -273,7 +284,7 @@ impl DawApp {
         region: RegionId,
         rect: Rect,
         left: f32,
-        theme: &Theme,
+        ink: Color32,
     ) {
         let Some((origin, notes)) = self.project.region_notes(region) else {
             return;
@@ -284,28 +295,27 @@ impl DawApp {
         ) else {
             return; // no notes
         };
-        // Below the name, with a little room at the edges.
-        let inner = Rect::from_min_max(
-            rect.left_top() + egui::vec2(0.0, 18.0),
-            rect.right_bottom() - egui::vec2(0.0, 3.0),
-        );
+        // Room at the top and bottom, so the highest and lowest notes show whole.
+        let inner = rect.shrink2(egui::vec2(0.0, 4.0));
         let span = (high - low).max(1) as f32;
         let on_region = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
         for note in notes {
             let y = inner.bottom() - (note.pitch - low) as f32 / span * inner.height();
             let x0 = self.timeline.x_of(beats(origin + note.start), left);
             let x1 = self.timeline.x_of(beats(origin + note.end()), left);
-            on_region.hline(
-                x0..=x1.max(x0 + 1.0),
-                y,
-                Stroke::new(2.0, theme.colors.note),
-            );
+            on_region.hline(x0..=x1.max(x0 + 1.0), y, Stroke::new(3.0, ink));
         }
     }
 
     /// `beat` in ticks, on the arrange view's grid. See [`snap`].
     fn snap(&self, beat: f64, round: fn(f64) -> f64) -> Ticks {
-        snap(&self.timeline, beat, round, self.free_placement)
+        snap(
+            &self.timeline,
+            beat,
+            round,
+            self.free_placement,
+            self.project.snap(),
+        )
     }
 }
 
@@ -322,14 +332,24 @@ pub(super) fn part_at(rect: Rect, x: f32) -> Part {
     }
 }
 
-/// `beat` in ticks, on the grid `view` shows (`round` picks the nearest line; `floor` the
-/// one to the left). With `free` (Alt held), it isn't snapped.
-pub(super) fn snap(view: &TimelineView, beat: f64, round: fn(f64) -> f64, free: bool) -> Ticks {
+/// `beat` in ticks, snapped as `setting` says (`round` picks the nearest point; `floor` the
+/// one to the left). Adaptive snaps to the grid `view` shows. With `free` (Alt held), or
+/// with snap off, it isn't snapped.
+pub(super) fn snap(
+    view: &TimelineView,
+    beat: f64,
+    round: fn(f64) -> f64,
+    free: bool,
+    setting: Snap,
+) -> Ticks {
     let ticks = beat * TICKS_PER_BEAT as f64;
-    if free {
-        return ticks.round() as Ticks;
-    }
-    (round(ticks / grid_ticks(view)) * grid_ticks(view)) as Ticks
+    let step = match setting {
+        _ if free => return ticks.round() as Ticks,
+        Snap::Off => return ticks.round() as Ticks,
+        Snap::Adaptive => grid_ticks(view),
+        fixed => fixed.ticks().map_or(1.0, |t| t as f64),
+    };
+    (round(ticks / step) * step) as Ticks
 }
 
 /// How many ticks apart the grid lines `view` shows are.
@@ -357,6 +377,22 @@ fn peak(content: &AudioContent, from: u64, to: u64) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapping_follows_the_setting() {
+        let view = TimelineView::default();
+        let beat = 1.3; // a little past the second beat
+        let at = |setting, free| snap(&view, beat, f64::round, free, setting);
+        assert_eq!(at(Snap::Bar, false), 0, "nearest bar is the first");
+        assert_eq!(at(Snap::Quarter, false), TICKS_PER_BEAT);
+        assert_eq!(
+            at(Snap::Sixteenth, false),
+            TICKS_PER_BEAT + TICKS_PER_BEAT / 4
+        );
+        let exact = (beat * TICKS_PER_BEAT as f64).round() as Ticks;
+        assert_eq!(at(Snap::Off, false), exact);
+        assert_eq!(at(Snap::Bar, true), exact, "Alt places freely");
+    }
 
     #[test]
     fn peaks_cover_short_and_long_stretches() {
