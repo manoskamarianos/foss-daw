@@ -2,6 +2,7 @@ use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use foss_daw_engine::{Command, Engine, EngineHandle};
 use foss_daw_ui_kit::Theme;
+mod audio_file;
 mod project;
 mod ui;
 use project::Project;
@@ -74,7 +75,11 @@ fn parse_command(input: &str, project: &mut Project) -> Result<Command, String> 
         ["stop"] => Ok(Command::Stop),
         ["bpm", bpm] => Ok(project.set_tempo(parse(bpm)?)),
         ["add", frequency] => Ok(project.add_sine(parse(frequency)?)),
-        ["clip", path, beat] => project.add_clip(path, parse(beat)?),
+        ["clip", path, beat] => {
+            let beat: f64 = parse(beat)?;
+            let start = (beat * foss_daw_engine::TICKS_PER_BEAT as f64).round() as i64;
+            project.add_audio_file(path, start)
+        }
         ["gain", track, gain] => {
             let track = track_index(track, project)?;
             Ok(project.set_gain(track, parse(gain)?))

@@ -1,8 +1,10 @@
-//! Playback: turns the regions and their notes into the sequence the engine plays.
+//! Playback: turns the regions into what the engine plays: notes into the sequence, and
+//! audio regions into clips.
 
 use super::Project;
 use super::regions::{Region, Ticks};
-use foss_daw_engine::NoteEvent;
+use foss_daw_engine::{AudioClip, NoteEvent};
+use std::sync::Arc;
 
 impl Project {
     /// Every note the song plays, as note-on and note-off events sorted by time.
@@ -39,6 +41,42 @@ impl Project {
         // At the same moment, notes end before new ones start, so a repeated note sounds again.
         events.sort_by_key(|e| (e.tick, e.velocity.is_some()));
         events
+    }
+
+    /// The clips an audio track plays. Like notes, only what can be seen plays: where a
+    /// region lies on top of another, the top one is heard.
+    pub(super) fn audio_clips(&self, track: usize) -> Vec<AudioClip> {
+        let Some(settings) = self.tracks.get(track) else {
+            return Vec::new();
+        };
+        let frames_per_tick = self.frames_per_tick();
+        let mut clips = Vec::new();
+        for (index, region) in settings.regions.iter().enumerate() {
+            let (Some(span), Some(content)) = (region.audio, self.audio.get(&region.content))
+            else {
+                continue;
+            };
+            // Where in the audio a tick of the region falls. Its end is exact.
+            let frame_at = |tick: Ticks| {
+                if tick >= region.end() {
+                    span.offset + span.length
+                } else {
+                    span.offset + ((tick - region.start) as f64 * frames_per_tick).round() as u64
+                }
+            };
+            for (from, to) in visible_parts(region, &settings.regions[index + 1..]) {
+                let (first, last) = (frame_at(from), frame_at(to));
+                if last > first {
+                    clips.push(AudioClip::new(
+                        Arc::clone(&content.samples),
+                        from,
+                        first,
+                        last - first,
+                    ));
+                }
+            }
+        }
+        clips
     }
 }
 

@@ -8,27 +8,24 @@ mod notes;
 mod playback;
 mod regions;
 
-use foss_daw_engine::{Clip, Command, MAX_SLOTS, Processor, Sine, Source, Synth, Track};
+use foss_daw_engine::{Command, MAX_SLOTS, Processor, Sine, Source, Synth, Track};
 use foss_daw_plugin_host::PluginHandle;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub use inserts::{Chain, EffectSettings, InsertSettings};
 pub use notes::{MidiContent, NoteId};
-pub use regions::{ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
+pub use regions::{
+    AudioContent, ContentId, PEAK_BLOCK, Region, RegionId, RegionKind, TICKS_PER_BEAT, Ticks,
+};
 
 /// What a track plays, as the app remembers it.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SourceSettings {
     Sine {
         frequency: f32,
     },
-    Clip {
-        /// Where the audio came from, so the project can be saved.
-        path: String,
-        samples: Arc<[f32]>,
-        start: u64,
-    },
+    /// Audio clips: its regions play audio files.
+    Audio,
     /// The built-in synth, living in this engine slot.
     Synth {
         slot: usize,
@@ -42,48 +39,12 @@ pub enum SourceSettings {
     },
 }
 
-/// Compared for undo. Audio is compared by which buffer it is, not sample by sample: it's
-/// never edited in place, so the same buffer means the same audio.
-impl PartialEq for SourceSettings {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Sine { frequency: a }, Self::Sine { frequency: b }) => a == b,
-            (
-                Self::Clip {
-                    path: a,
-                    samples: sa,
-                    start: ta,
-                },
-                Self::Clip {
-                    path: b,
-                    samples: sb,
-                    start: tb,
-                },
-            ) => a == b && Arc::ptr_eq(sa, sb) && ta == tb,
-            (Self::Synth { slot: a }, Self::Synth { slot: b }) => a == b,
-            (
-                Self::Plugin {
-                    slot: a,
-                    path: pa,
-                    id: ia,
-                },
-                Self::Plugin {
-                    slot: b,
-                    path: pb,
-                    id: ib,
-                },
-            ) => a == b && pa == pb && ia == ib,
-            _ => false,
-        }
-    }
-}
-
 impl SourceSettings {
     /// The engine slot this source's processor lives in, if it has one.
     fn slot(&self) -> Option<usize> {
         match self {
             Self::Synth { slot } | Self::Plugin { slot, .. } => Some(*slot),
-            Self::Sine { .. } | Self::Clip { .. } => None,
+            Self::Sine { .. } | Self::Audio => None,
         }
     }
 }
@@ -125,8 +86,10 @@ pub struct Project {
     /// The main-thread halves of loaded plugins, with their slots.
     /// Each must stay alive until the engine has handed its processor back.
     plugins: Vec<(usize, PluginHandle)>,
-    /// What each region plays, by content ID.
+    /// What each MIDI region plays, by content ID.
     contents: HashMap<ContentId, MidiContent>,
+    /// What each audio region plays, by content ID.
+    audio: HashMap<ContentId, AudioContent>,
     /// The last ID handed out to a region, a content, a note or a processor.
     next_id: u64,
     /// Which processor is in each slot, by a key that stays the same while it lives. Undo
@@ -152,6 +115,7 @@ impl Project {
             free_slots: Vec::new(),
             plugins: Vec::new(),
             contents: HashMap::new(),
+            audio: HashMap::new(),
             next_id: 0,
             keys: HashMap::new(),
             stash: HashMap::new(),
@@ -224,6 +188,8 @@ impl Project {
 
     pub fn set_tempo(&mut self, bpm: f64) -> Command {
         self.tempo = bpm;
+        // Audio keeps its speed, so its length in beats changes.
+        self.sync_audio_ticks();
         Command::SetTempo(bpm)
     }
 
@@ -241,19 +207,29 @@ impl Project {
         Command::SetTracks(self.build_tracks())
     }
 
-    pub fn add_clip(&mut self, path: &str, beat: f64) -> Result<Command, String> {
-        let samples = load_wav(path, self.sample_rate as u32).map_err(|e| e.to_string())?;
-        let start = (beat * 60.0 / self.tempo * self.sample_rate as f64) as u64;
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+    /// The clips each track plays, in track order (empty for all but audio tracks). When this
+    /// changes, the engine needs the tracks again: see [`Project::tracks_command`].
+    pub fn audio_layout(&self) -> Vec<Vec<foss_daw_engine::AudioClip>> {
+        (0..self.tracks.len())
+            .map(|t| self.audio_clips(t))
+            .collect()
+    }
+
+    /// Sends the engine the whole track list again.
+    pub fn tracks_command(&self) -> Command {
+        Command::SetTracks(self.build_tracks())
+    }
+
+    /// Adds an empty audio track.
+    pub fn add_audio_track(&mut self) -> Command {
+        let number = 1 + self
+            .tracks
+            .iter()
+            .filter(|t| t.source == SourceSettings::Audio)
+            .count();
         self.tracks.push(TrackSettings {
-            name,
-            source: SourceSettings::Clip {
-                path: path.to_string(),
-                samples,
-                start,
-            },
+            name: format!("Audio {number}"),
+            source: SourceSettings::Audio,
             gain: 1.0,
             pan: 0.0,
             regions: Vec::new(),
@@ -261,6 +237,20 @@ impl Project {
             soloed: false,
             inserts: Vec::new(),
         });
+        Command::SetTracks(self.build_tracks())
+    }
+
+    /// Adds an audio track named after the file, playing it from `start`.
+    pub fn add_audio_file(&mut self, path: &str, start: Ticks) -> Result<Command, String> {
+        self.add_audio_track();
+        let track = self.tracks.len() - 1;
+        if let Err(e) = self.add_audio_region(track, path, start) {
+            self.tracks.pop();
+            return Err(e);
+        }
+        self.tracks[track].name = std::path::Path::new(path)
+            .file_name()
+            .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
         Ok(Command::SetTracks(self.build_tracks()))
     }
 
@@ -524,9 +514,7 @@ impl Project {
                     SourceSettings::Sine { frequency } => {
                         Source::Sine(Sine::new(*frequency, self.sample_rate))
                     }
-                    SourceSettings::Clip { samples, start, .. } => {
-                        Source::Clip(Clip::new(Arc::clone(samples), *start))
-                    }
+                    SourceSettings::Audio => Source::Audio(self.audio_clips(index)),
                     SourceSettings::Synth { slot } | SourceSettings::Plugin { slot, .. } => {
                         Source::Slot(*slot)
                     }
@@ -539,41 +527,6 @@ impl Project {
             })
             .collect()
     }
-}
-
-fn load_wav(path: &str, sample_rate: u32) -> Result<Arc<[f32]>, Box<dyn std::error::Error>> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-
-    if spec.sample_rate != sample_rate {
-        return Err(format!(
-            "{path} is {} Hz, but the engine runs at {sample_rate} Hz",
-            spec.sample_rate
-        )
-        .into());
-    }
-
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let max = (1_i64 << (spec.bits_per_sample - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / max))
-                .collect::<Result<_, _>>()?
-        }
-    };
-
-    let stereo: Vec<f32> = match spec.channels {
-        1 => samples.iter().flat_map(|&s| [s, s]).collect(),
-        2 => samples,
-        n => {
-            return Err(
-                format!("{path} has {n} channels; only mono and stereo are supported").into(),
-            );
-        }
-    };
-    Ok(stereo.into())
 }
 
 #[cfg(test)]
@@ -708,7 +661,7 @@ mod tests {
         }
         writer.finalize().unwrap();
 
-        let samples = load_wav(path.to_str().unwrap(), 48_000).unwrap();
+        let samples = crate::audio_file::load(path.to_str().unwrap(), 48_000).unwrap();
         assert_eq!(&samples[..], &[0.0, 0.0, 0.5, 0.5, -0.5, -0.5]);
     }
 }

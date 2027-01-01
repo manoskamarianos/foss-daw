@@ -5,10 +5,10 @@
 //! "collect all", can come later.)
 
 use super::notes::{MIN_NOTE_LENGTH, MidiContent, Note, TOP_PITCH};
-use super::regions::{MIN_REGION_LENGTH, Region, TICKS_PER_BEAT, Ticks};
-use super::{
-    Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings, load_wav,
+use super::regions::{
+    AudioContent, AudioSpan, MIN_REGION_LENGTH, Region, RegionKind, TICKS_PER_BEAT, Ticks,
 };
+use super::{Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use foss_daw_engine::{Command, Processor, Synth, Utility};
@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 ///   Mute, solo, the master gain and inserts were added later without a bump: older
 ///   version 2 apps can safely ignore them, and files without them load unmuted at 0 dB
 ///   with no effects.
-const VERSION: u32 = 2;
+/// - 3: audio tracks, with audio regions. A version 2 clip track loads as an audio track
+///   holding one region.
+const VERSION: u32 = 3;
 
 /// A whole project file.
 #[derive(Serialize, Deserialize)]
@@ -89,7 +91,20 @@ struct RegionFile {
     /// How far into its notes the region begins (see `Region::offset`).
     #[serde(default)]
     offset: Ticks,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<NoteFile>,
+    /// An audio region's file, and the part of it that plays. Its `length` and `offset` in
+    /// ticks are saved too, but only these count: audio keeps its own speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio: Option<AudioRegionFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AudioRegionFile {
+    path: String,
+    /// In seconds rather than frames, so they mean the same at any sample rate.
+    offset_seconds: f64,
+    length_seconds: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +123,9 @@ enum SourceFile {
     Sine {
         frequency: f32,
     },
+    /// Audio clips, in the track's regions.
+    Audio,
+    /// Version 2 and older: one audio file, on its own. Loads as an audio track.
     Clip {
         path: String,
         /// In seconds rather than frames, so it means the same at any sample rate.
@@ -245,10 +263,7 @@ impl Project {
                     SourceSettings::Sine { frequency } => SourceFile::Sine {
                         frequency: *frequency,
                     },
-                    SourceSettings::Clip { path, start, .. } => SourceFile::Clip {
-                        path: path.clone(),
-                        start_seconds: *start as f64 / self.sample_rate as f64,
-                    },
+                    SourceSettings::Audio => SourceFile::Audio,
                     SourceSettings::Synth { .. } => SourceFile::Synth,
                     SourceSettings::Plugin { slot, path, id } => SourceFile::Plugin {
                         path: path.clone(),
@@ -290,13 +305,17 @@ impl Project {
     pub fn load(&mut self, path: &str) -> Result<Loaded, String> {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("couldn't read {path}: {e}"))?;
-        let file: ProjectFile = serde_json::from_str(&text)
+        let mut file: ProjectFile = serde_json::from_str(&text)
             .map_err(|e| format!("{path} isn't a valid project: {e}"))?;
         if file.version > VERSION {
             return Err(format!(
                 "{path} was saved by a newer version of foss-daw (format {}, this one reads up to {VERSION})",
                 file.version
             ));
+        }
+
+        for track in &mut file.tracks {
+            upgrade_clip_track(track, file.tempo, file.ticks_per_beat);
         }
 
         // 1. Load everything. Nothing about the current project changes yet.
@@ -407,17 +426,9 @@ impl Project {
             SourceFile::Sine { frequency } => {
                 LoadedSource::Ready(SourceSettings::Sine { frequency })
             }
-            SourceFile::Clip {
-                path,
-                start_seconds,
-            } => {
-                let samples = load_wav(&path, self.sample_rate as u32)
-                    .map_err(|e| format!("track \"{}\": {e}", track.name))?;
-                LoadedSource::Ready(SourceSettings::Clip {
-                    path,
-                    samples,
-                    start: (start_seconds * self.sample_rate as f64).round() as u64,
-                })
+            // Old clip tracks were turned into audio tracks above.
+            SourceFile::Audio | SourceFile::Clip { .. } => {
+                LoadedSource::Ready(SourceSettings::Audio)
             }
             SourceFile::Synth => LoadedSource::Synth(Box::new(Synth::new(self.sample_rate))),
             SourceFile::Plugin { path, id, state } => {
@@ -541,8 +552,27 @@ impl Project {
         Ok(())
     }
 
+    /// Loads the audio file a saved audio region plays, and works out the part that plays,
+    /// kept inside the file.
+    fn load_audio_region(
+        &self,
+        file: &AudioRegionFile,
+    ) -> Result<(AudioContent, AudioSpan), String> {
+        let content = self.load_audio(&file.path)?;
+        let frames = |seconds: f64| (seconds.max(0.0) * self.sample_rate as f64).round() as u64;
+        let total = content.frames();
+        if total == 0 {
+            return Err(format!("{} has no audio in it", file.path));
+        }
+        let offset = frames(file.offset_seconds).min(total - 1);
+        let length = frames(file.length_seconds).clamp(1, total - offset);
+        Ok((content, AudioSpan { offset, length }))
+    }
+
     /// A region as it's saved.
     fn region_file(&self, region: &Region) -> RegionFile {
+        let audio = region.audio.zip(self.audio.get(&region.content));
+        let seconds = |frames: u64| frames as f64 / self.sample_rate as f64;
         let notes = self
             .contents
             .get(&region.content)
@@ -560,6 +590,11 @@ impl Project {
                     velocity: n.velocity,
                 })
                 .collect(),
+            audio: audio.map(|(span, content)| AudioRegionFile {
+                path: content.path.clone(),
+                offset_seconds: seconds(span.offset),
+                length_seconds: seconds(span.length),
+            }),
         }
     }
 
@@ -576,37 +611,89 @@ impl Project {
         if regions.is_empty() {
             return;
         }
-        if !self.accepts_regions(track) {
-            let name = &self.tracks[track].name;
+        let name = self.tracks[track].name.clone();
+        let kind = self.region_kind(track);
+        if kind.is_none() {
             warnings.push(format!(
                 "track \"{name}\" can't hold regions; they were left out"
             ));
             return;
         }
+        let frames_per_tick = self.frames_per_tick();
         let ticks_per_beat = ticks_per_beat.max(1);
         let convert = |t: Ticks| t * TICKS_PER_BEAT / ticks_per_beat;
         for region in regions {
-            let notes = region
-                .notes
-                .into_iter()
-                .map(|n| Note {
-                    id: self.new_note_id(),
-                    start: convert(n.start).max(0),
-                    length: convert(n.length).max(MIN_NOTE_LENGTH),
-                    pitch: n.pitch.min(TOP_PITCH),
-                    velocity: n.velocity.clamp(0.0, 1.0),
-                })
-                .collect();
-            let region = Region {
+            let wanted = if region.audio.is_some() {
+                RegionKind::Audio
+            } else {
+                RegionKind::Midi
+            };
+            if kind != Some(wanted) {
+                warnings.push(format!(
+                    "track \"{name}\" can't hold this kind of region; one was left out"
+                ));
+                continue;
+            }
+            let (content, audio) = match &region.audio {
+                Some(file) => match self.load_audio_region(file) {
+                    Ok((content, span)) => (self.new_audio_content(content), Some(span)),
+                    Err(e) => {
+                        warnings.push(format!("track \"{name}\": {e}; a region was left out"));
+                        continue;
+                    }
+                },
+                None => {
+                    let notes = region
+                        .notes
+                        .into_iter()
+                        .map(|n| Note {
+                            id: self.new_note_id(),
+                            start: convert(n.start).max(0),
+                            length: convert(n.length).max(MIN_NOTE_LENGTH),
+                            pitch: n.pitch.min(TOP_PITCH),
+                            velocity: n.velocity.clamp(0.0, 1.0),
+                        })
+                        .collect();
+                    (self.new_content(MidiContent { notes }), None)
+                }
+            };
+            let mut region = Region {
                 id: self.new_region_id(),
                 start: convert(region.start).max(0),
                 length: convert(region.length).max(MIN_REGION_LENGTH),
                 offset: convert(region.offset).max(0),
-                content: self.new_content(MidiContent { notes }),
+                content,
+                audio,
             };
+            region.sync_ticks(frames_per_tick);
             self.tracks[track].regions.push(region);
         }
     }
+}
+
+/// Turns a version 2 clip track, one audio file from a start time, into an audio track with
+/// one region playing the whole file.
+fn upgrade_clip_track(track: &mut TrackFile, tempo: f64, ticks_per_beat: Ticks) {
+    let SourceFile::Clip {
+        path,
+        start_seconds,
+    } = &track.source
+    else {
+        return;
+    };
+    let start = (start_seconds * tempo / 60.0 * ticks_per_beat as f64).round() as Ticks;
+    track.regions = vec![RegionFile {
+        start,
+        length: 0,
+        offset: 0,
+        notes: Vec::new(),
+        audio: Some(AudioRegionFile {
+            path: path.clone(),
+            offset_seconds: 0.0,
+            length_seconds: f64::MAX, // the whole file: it's cut to the file's length
+        }),
+    }];
+    track.source = SourceFile::Audio;
 }
 
 /// An effect as it's saved. `state_of` gives a plugin's saved settings by slot.
@@ -636,7 +723,7 @@ mod tests {
             .into_owned()
     }
 
-    /// A short mono WAV for clip tracks.
+    /// A one-second mono WAV for audio tracks.
     fn write_wav(path: &str) {
         let spec = hound::WavSpec {
             channels: 1,
@@ -645,8 +732,8 @@ mod tests {
             sample_format: hound::SampleFormat::Int,
         };
         let mut writer = hound::WavWriter::create(path, spec).unwrap();
-        for sample in [0_i16, 1_000, -1_000] {
-            writer.write_sample(sample).unwrap();
+        for n in 0..48_000 {
+            writer.write_sample((n % 100) as i16 * 100).unwrap();
         }
         writer.finalize().unwrap();
     }
@@ -658,7 +745,9 @@ mod tests {
         let mut project = Project::new(48_000.0);
         project.set_tempo(140.0);
         project.add_sine(330.0);
-        project.add_clip(&wav, 4.0).unwrap();
+        project.add_audio_file(&wav, 4 * TICKS_PER_BEAT).unwrap();
+        let clip = project.tracks()[1].regions[0].id;
+        project.trim_region_start(clip, 5 * TICKS_PER_BEAT); // hides the first bit of audio
         project.add_synth().unwrap();
         project.set_gain(0, 0.7);
         project.set_pan(2, -0.5);
@@ -687,11 +776,16 @@ mod tests {
                 .collect()
         };
         assert_eq!(summary(&loaded), summary(&project));
-        let clip_start = |p: &Project| match &p.tracks()[1].source {
-            SourceSettings::Clip { start, .. } => *start,
-            _ => panic!("track 2 should be a clip"),
+        let audio = |p: &Project| {
+            let region = &p.tracks()[1].regions[0];
+            (
+                region.start,
+                region.audio,
+                p.audio[&region.content].path.clone(),
+            )
         };
-        assert_eq!(clip_start(&loaded), clip_start(&project));
+        assert_eq!(loaded.tracks()[1].source, SourceSettings::Audio);
+        assert_eq!(audio(&loaded), audio(&project));
         assert!(matches!(
             loaded.tracks()[2].source,
             SourceSettings::Synth { .. }
@@ -701,6 +795,40 @@ mod tests {
             .filter(|c| matches!(c, Command::SetSlot { .. }))
             .count();
         assert_eq!(set_slots, 1, "the synth needs exactly one SetSlot");
+    }
+
+    #[test]
+    fn an_old_clip_track_loads_as_an_audio_track_with_one_region() {
+        let wav = temp_path("foss-daw-old-clip.wav");
+        write_wav(&wav);
+        let path = temp_path("foss-daw-old-clip.fdaw");
+        let json = format!(
+            r#"{{ "version": 2, "tempo": 120.0, "tracks": [
+                {{ "name": "Old", "gain": 1.0, "pan": 0.0,
+                   "source": {{ "type": "clip", "path": "{wav}", "start_seconds": 1.0 }} }}
+            ] }}"#
+        );
+        std::fs::write(&path, json).unwrap();
+
+        let mut project = Project::new(48_000.0);
+        project.load(&path).unwrap();
+
+        let track = &project.tracks()[0];
+        assert_eq!(track.source, SourceSettings::Audio);
+        let region = &track.regions[0];
+        assert_eq!(
+            region.start,
+            2 * TICKS_PER_BEAT,
+            "a second is two beats at 120 BPM"
+        );
+        assert_eq!(
+            region.audio,
+            Some(AudioSpan {
+                offset: 0,
+                length: 48_000
+            }),
+            "the whole file"
+        );
     }
 
     #[test]
