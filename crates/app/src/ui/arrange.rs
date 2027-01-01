@@ -82,7 +82,6 @@ impl DawApp {
             })
             .inner;
         self.update_region_drag(ui, left, &rows);
-        self.region_keys(ui);
 
         if self.project.tracks().is_empty() {
             painter.text(

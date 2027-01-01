@@ -1,5 +1,6 @@
 //! The bar along the top: transport controls on the left, the project file on the right.
 
+use super::commands::Action;
 use super::layout::PanelKind;
 use super::{BEATS_PER_BAR, DawApp};
 use crate::project::Ticks;
@@ -69,7 +70,7 @@ impl DawApp {
             }
             let mut click = self.project.metronome();
             if w::toggle(ui, &mut click, "Click")
-                .on_hover_text("Metronome")
+                .on_hover_text(self.hint("Metronome", Action::Metronome, ui))
                 .changed()
             {
                 let command = self.project.set_metronome(click);
@@ -84,6 +85,18 @@ impl DawApp {
             self.position(ui);
             w::toggle(ui, &mut self.follow, "Follow")
                 .on_hover_text("Keep the playhead in view while playing");
+            let mut keys = self.piano_keys;
+            let hint = self.hint(
+                "Play notes from the computer keyboard",
+                Action::PianoKeys,
+                ui,
+            );
+            if w::toggle(ui, &mut keys, "Keys")
+                .on_hover_text(hint)
+                .changed()
+            {
+                self.set_piano_keys(keys);
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last one added is the leftmost.
@@ -120,7 +133,15 @@ impl DawApp {
         self.send(Command::Locate(self.play_start));
     }
 
-    fn toggle_play(&mut self) {
+    /// A hover hint with the action's key, like "Metronome (Ctrl+M)".
+    fn hint(&self, text: &str, action: Action, ui: &egui::Ui) -> String {
+        match self.keymap.keys_for(action, ui.ctx()) {
+            Some(keys) => format!("{text} ({keys})"),
+            None => text.to_string(),
+        }
+    }
+
+    pub(super) fn toggle_play(&mut self) {
         if self.playing {
             self.stop();
         } else {
@@ -132,18 +153,6 @@ impl DawApp {
     pub(super) fn locate(&mut self, tick: Ticks) {
         self.play_start = tick.max(0);
         self.send(Command::Locate(self.play_start));
-    }
-
-    /// Space starts and stops, unless you're typing.
-    pub(super) fn space_key(&mut self, ui: &egui::Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
-        // Taken before any widget sees it, or a focused button would be clicked as well.
-        let space = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
-        if space {
-            self.toggle_play();
-        }
     }
 
     fn position(&self, ui: &mut egui::Ui) {
@@ -163,7 +172,7 @@ impl DawApp {
         );
     }
 
-    fn save_project(&mut self) {
+    pub(super) fn save_project(&mut self) {
         match self.project.save(&self.project_path) {
             Ok(warnings) => {
                 self.error = None;
@@ -173,7 +182,7 @@ impl DawApp {
         }
     }
 
-    fn load_project(&mut self) {
+    pub(super) fn load_project(&mut self) {
         match self.project.load(&self.project_path) {
             Ok(loaded) => {
                 self.warnings = loaded.warnings;

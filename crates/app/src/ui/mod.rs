@@ -8,6 +8,7 @@
 
 mod arrange;
 mod browser;
+mod commands;
 mod layout;
 mod mixer;
 mod piano_roll;
@@ -87,6 +88,12 @@ struct DawApp {
     warnings: Vec<String>,
     /// Whether the window title shows unsaved changes, so it's only changed when needed.
     title_unsaved: bool,
+    /// Which key runs which action.
+    keymap: commands::Keymap,
+    /// The panel last clicked in: it gets the keys that depend on where you are.
+    focus: layout::PanelKind,
+    /// Whether the computer keyboard plays notes (Ctrl+T). Off: letters are shortcuts.
+    piano_keys: bool,
 }
 
 impl DawApp {
@@ -136,19 +143,6 @@ impl DawApp {
         }
     }
 
-    /// Alt+1, Alt+2… switch screens.
-    fn screen_keys(&mut self, ui: &egui::Ui) {
-        use egui::{Key, Modifiers};
-        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
-        for (index, key) in keys.into_iter().enumerate() {
-            if index < self.layout.screens.len()
-                && ui.input_mut(|i| i.consume_key(Modifiers::ALT, key))
-            {
-                self.layout.current = index;
-            }
-        }
-    }
-
     /// Saves the layout when it changed, once the mouse is let go (not on every frame of
     /// dragging a divider).
     fn save_layout(&mut self, ui: &egui::Ui) {
@@ -179,27 +173,6 @@ impl DawApp {
             let title = if unsaved { "foss-daw •" } else { "foss-daw" };
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
-        }
-    }
-
-    /// Ctrl+Z undoes; Ctrl+Shift+Z or Ctrl+Y redoes. Not while typing: text fields have
-    /// their own undo.
-    fn undo_keys(&mut self, ui: &egui::Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
-        use egui::{Key, Modifiers};
-        let (undo, redo) = ui.input_mut(|i| {
-            // Shift first: Ctrl+Shift+Z would otherwise count as Ctrl+Z.
-            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || i.consume_key(Modifiers::COMMAND, Key::Y);
-            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
-            (undo, redo)
-        });
-        if undo {
-            self.undo();
-        } else if redo {
-            self.redo();
         }
     }
 
@@ -247,15 +220,33 @@ impl DawApp {
         });
     }
 
-    fn keyboard(&mut self, ui: &mut egui::Ui) {
-        // Letters typed into a text field are text, not notes.
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
-        // The track of the region open in the piano roll, or else the first instrument track.
+    /// The track the computer keyboard plays: the one whose region is open in the piano
+    /// roll, or else the first instrument track.
+    fn piano_track(&self) -> Option<usize> {
         let open = self.piano_roll.as_ref();
         let open_track = open.and_then(|roll| self.project.region_track(roll.region));
-        let Some(track) = open_track.or(self.project.instrument_track()) else {
+        open_track.or(self.project.instrument_track())
+    }
+
+    /// Turns the computer-keyboard piano on or off. Turning it off lets go of any held note.
+    pub(super) fn set_piano_keys(&mut self, on: bool) {
+        if self.piano_keys
+            && !on
+            && let Some(track) = self.piano_track()
+        {
+            for (_, note) in PIANO_KEYS {
+                self.send(Command::NoteOff { track, note });
+            }
+        }
+        self.piano_keys = on;
+    }
+
+    fn keyboard(&mut self, ui: &mut egui::Ui) {
+        // Off, letters are shortcuts; and letters typed into a text field are text.
+        if !self.piano_keys || ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let Some(track) = self.piano_track() else {
             return; // no instrument track yet
         };
 
@@ -268,8 +259,9 @@ impl DawApp {
                         key,
                         pressed,
                         repeat: false,
+                        modifiers,
                         ..
-                    } => {
+                    } if !(modifiers.command || modifiers.ctrl || modifiers.alt) => {
                         let (_, note) = PIANO_KEYS.iter().find(|(k, _)| k == key)?;
                         Some(if *pressed {
                             Command::NoteOn {
@@ -298,9 +290,7 @@ impl eframe::App for DawApp {
         let now = ui.input(|i| i.time);
         self.update_meters(now);
 
-        self.space_key(ui);
-        self.undo_keys(ui);
-        self.screen_keys(ui);
+        self.run_keys(ui);
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
@@ -379,6 +369,9 @@ pub fn run(
         error: None,
         warnings: layout_warning.into_iter().collect(),
         title_unsaved: false,
+        keymap: commands::Keymap::fl_style(),
+        focus: layout::PanelKind::Arrange,
+        piano_keys: false,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

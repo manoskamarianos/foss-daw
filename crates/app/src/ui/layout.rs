@@ -409,6 +409,13 @@ impl DawApp {
 
     /// Draws one panel into `rect`.
     fn panel(&mut self, ui: &mut Ui, kind: PanelKind, rect: Rect) {
+        // A click anywhere in a panel gives it the keys, even if a widget there takes the click.
+        let clicked_here = ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+        });
+        if clicked_here {
+            self.focus = kind;
+        }
         let theme = Theme::get(ui.ctx());
         // The timeline fills its space; the other panels get the panel look, with a margin.
         let (fill, margin) = match kind {

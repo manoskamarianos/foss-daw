@@ -10,7 +10,7 @@
 use super::piano_roll::PianoRoll;
 use super::{BEATS_PER_BAR, DawApp, arrange::MIN_LINE_GAP};
 use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, TICKS_PER_BEAT, Ticks};
-use eframe::egui::{self, Align2, CursorIcon, FontId, Key, Painter, Rect, Sense, Stroke, Ui};
+use eframe::egui::{self, Align2, CursorIcon, FontId, Painter, Rect, Sense, Stroke, Ui};
 use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
 
 /// How close to a region's edge (in pixels) a drag trims instead of moving.
@@ -203,26 +203,6 @@ impl DawApp {
 
     /// Delete or Backspace deletes the selected note in the piano roll, or else the
     /// selected region.
-    pub(super) fn region_keys(&mut self, ui: &Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
-            return; // typing in a text field
-        }
-        let pressed = ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
-        if !pressed {
-            return;
-        }
-        // A note goes first, but only if the piano roll is showing.
-        let roll_shown = self.layout.shows(super::layout::PanelKind::PianoRoll);
-        if roll_shown
-            && let Some(roll) = &mut self.piano_roll
-            && let Some(note) = roll.selected.take()
-        {
-            self.project.delete_note(roll.region, note);
-        } else if let Some(id) = self.selected.take() {
-            self.project.delete_region(id);
-        }
-    }
-
     /// Selects a region; a note selected in the piano roll is let go, so Delete is clear.
     fn select_region(&mut self, id: RegionId) {
         self.selected = Some(id);
