@@ -35,7 +35,7 @@ impl Note {
 }
 
 /// What a MIDI region plays.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MidiContent {
     pub notes: Vec<Note>,
 }

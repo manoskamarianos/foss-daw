@@ -10,6 +10,16 @@ impl DawApp {
     pub(super) fn transport_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             w::toggle(ui, &mut self.show_browser, "Browser");
+            ui.add_enabled_ui(self.project.can_undo(), |ui| {
+                if w::button(ui, "Undo").clicked() {
+                    self.undo();
+                }
+            });
+            ui.add_enabled_ui(self.project.can_redo(), |ui| {
+                if w::button(ui, "Redo").clicked() {
+                    self.redo();
+                }
+            });
             let mut mixer = self.bottom == Some(super::Bottom::Mixer);
             if w::toggle(ui, &mut mixer, "Mixer").changed() {
                 self.bottom = mixer.then_some(super::Bottom::Mixer);
