@@ -260,32 +260,6 @@ impl Transport {
     }
 }
 
-/// A piece of recorded audio
-pub struct Clip {
-    /// Stereo samples, interleaved: [L, R, L, R, ...]. SHare with teh app, never copied.
-    samples: Arc<[f32]>,
-    /// The frame where the clip starts on the timeline
-    start: u64,
-}
-
-impl Clip {
-    pub fn new(samples: Arc<[f32]>, start: u64) -> Self {
-        Self { samples, start }
-    }
-
-    /// Returns the (left, right) pair at a timeline position, or silence outside the clip.
-    fn frame_at(&self, position: u64) -> (f32, f32) {
-        let Some(offset) = position.checked_sub(self.start) else {
-            return (0.0, 0.0);
-        };
-        let index = offset as usize * 2;
-        match self.samples.get(index..index + 2) {
-            Some(&[left, right]) => (left, right),
-            _ => (0.0, 0.0),
-        }
-    }
-}
-
 /// How long the fades at audio edges are, in seconds: 4 ms, too short to hear as a fade, but
 /// long enough that cutting into a sound doesn't click.
 const EDGE_FADE: f64 = 0.004;
@@ -357,7 +331,6 @@ impl PartialEq for AudioClip {
 /// What a track plays.
 pub enum Source {
     Sine(Sine),
-    Clip(Clip),
     /// Audio clips on the timeline, in any order. They should not overlap: the app works out
     /// which one is heard.
     Audio(Vec<AudioClip>),
@@ -441,11 +414,6 @@ impl Track {
                     let sample = sine.next_sample();
                     *l = sample;
                     *r = sample;
-                }
-            }
-            (Source::Clip(clip), Some(start)) => {
-                for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-                    (*l, *r) = clip.frame_at(start + i as u64);
                 }
             }
             (Source::Audio(clips), Some(start)) => {
@@ -1358,28 +1326,11 @@ mod tests {
     }
 
     #[test]
-    fn clip_plays_at_its_start_position() {
-        let (mut engine, mut handle) = Engine::new(48_000.0);
-        let samples: Arc<[f32]> = vec![1.0; 100 * 2].into(); // 100 stereo frames
-        let clip = Track::new(Source::Clip(Clip::new(samples, 5_000)));
-        handle.send(Command::SetTracks(vec![clip])).unwrap();
-        handle.send(Command::Play).unwrap();
-
-        let audio = engine.render(6_000, 2);
-        let left = |frame: usize| audio[frame * 2];
-
-        // The metronome beeps until frame 2,400, so check after that.
-        assert_eq!(left(4_999), 0.0, "sound before the clip starts");
-        assert!(left(5_000) > 0.0, "clip didn't start on time");
-        assert!(left(5_099) > 0.0, "clip ended early");
-        assert_eq!(left(5_100), 0.0, "sound after the clip ends");
-    }
-
-    #[test]
     fn gain_scales_the_output() {
         let (mut engine, mut handle) = Engine::new(48_000.0);
         let samples: Arc<[f32]> = vec![1.0; 10_000 * 2].into();
-        let clip = Track::new(Source::Clip(Clip::new(samples, 0))).with_gain(0.5);
+        let clip =
+            Track::new(Source::Audio(vec![AudioClip::new(samples, 0, 0, 10_000)])).with_gain(0.5);
         handle.send(Command::SetTracks(vec![clip])).unwrap();
         handle.send(Command::Play).unwrap();
 
@@ -1394,7 +1345,7 @@ mod tests {
     /// A track of constant 1.0 samples, long enough for any test.
     fn loud_clip() -> Track {
         let samples: Arc<[f32]> = vec![1.0; 200_000 * 2].into();
-        Track::new(Source::Clip(Clip::new(samples, 0)))
+        Track::new(Source::Audio(vec![AudioClip::new(samples, 0, 0, 200_000)]))
     }
 
     #[test]
