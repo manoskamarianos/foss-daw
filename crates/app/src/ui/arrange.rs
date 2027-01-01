@@ -181,7 +181,8 @@ impl DawApp {
 
     /// A track's header, as in the design: a strip in the track's colour with its kind's
     /// icon, the name with M and S under it, and the volume knob. Click to select the
-    /// track; right-click for more. Returns true if "Remove track" was picked.
+    /// track and open its instrument; right-click for more. Returns true if "Remove track" was
+    /// picked.
     fn track_header(&mut self, ui: &mut Ui, index: usize, header: Rect) -> bool {
         let theme = Theme::get(ui.ctx());
         let colors = &theme.colors;
@@ -200,8 +201,19 @@ impl DawApp {
             ui.scope_id().with(("header", index)),
             Sense::click(),
         );
+        // A click selects the track and opens its instrument's window, if it has one.
+        let response = if has_editor {
+            response
+                .on_hover_text("Open the instrument's window")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
         if response.clicked() {
             self.selected_track = Some(index);
+            if has_editor {
+                self.toggle_editor(index);
+            }
         }
         let mut remove = false;
         response.context_menu(|ui| {
@@ -224,7 +236,7 @@ impl DawApp {
         };
         painter.rect_filled(header, 0.0, fill);
 
-        // The colour strip, with the kind's icon. Clicking it opens the instrument.
+        // The colour strip, with the kind's icon.
         let strip = Rect::from_x_y_ranges(header.left()..=header.left() + 20.0, header.y_range());
         painter.rect_filled(strip, 0.0, color);
         let (icon, kind) = if is_audio {
@@ -233,17 +245,9 @@ impl DawApp {
             (Icon::MidiTrack, "MIDI track")
         };
         w::paint_icon(painter, icon, strip.center(), 14.0, hex(0x15181C));
-        let strip_response =
-            ui.interact(strip, ui.scope_id().with(("strip", index)), Sense::click());
-        if has_editor {
-            let strip_response = strip_response
-                .on_hover_text("Open the instrument's window")
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if strip_response.clicked() {
-                self.toggle_editor(index);
-            }
-        } else {
-            strip_response.on_hover_text(kind);
+        if !has_editor {
+            ui.interact(strip, ui.scope_id().with(("strip", index)), Sense::hover())
+                .on_hover_text(kind);
         }
 
         // The name, with M and S under it.

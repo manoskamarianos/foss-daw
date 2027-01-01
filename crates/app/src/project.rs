@@ -332,7 +332,7 @@ impl Project {
         let slot = self.take_slot()?;
         let synth = Box::new(Synth::new(self.sample_rate));
         Ok(self.add_slot_track(
-            "Synth".to_string(),
+            "MIDI".to_string(),
             SourceSettings::Synth { slot },
             synth,
             0.5,
