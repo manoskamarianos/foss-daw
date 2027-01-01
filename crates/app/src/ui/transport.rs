@@ -18,7 +18,7 @@ const GAP: f32 = 12.0;
 /// The transport buttons: five 34 px ones, the 46 px Play button, and the gaps.
 const TRANSPORT_WIDTH: f32 = 5.0 * 34.0 + 46.0 + 5.0 * 4.0;
 /// The readout: bar and beat, time, tempo, meter.
-const DISPLAY_WIDTH: f32 = 118.0 + 84.0 + 62.0 + 42.0;
+const DISPLAY_WIDTH: f32 = 118.0 + 84.0 + 62.0 + 48.0;
 
 impl DawApp {
     pub(super) fn transport_bar(&mut self, ui: &mut egui::Ui) {
@@ -199,7 +199,7 @@ impl DawApp {
         w::readout_cell(ui, time_cell, &time, "Time");
         let tempo_cell = cell(62.0);
         self.tempo_cell(ui, tempo_cell);
-        let meter_cell = cell(42.0);
+        let meter_cell = cell(48.0);
         w::readout_cell(ui, meter_cell, "4/4", "Meter");
     }
 

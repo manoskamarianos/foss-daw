@@ -99,16 +99,16 @@ pub fn readout_cell(ui: &Ui, rect: egui::Rect, value: &str, name: &str) {
         egui::Stroke::new(1.0, colors.border),
     );
     let x = rect.left() + 10.0;
-    let top = rect.center().y - 15.0;
+    let top = rect.center().y - 15.5;
     painter.text(
-        egui::pos2(x, top + 1.0),
+        egui::pos2(x, top),
         egui::Align2::LEFT_TOP,
         value,
         crate::fonts::value(12.0),
         colors.text,
     );
     painter.text(
-        egui::pos2(x, top + 16.0),
+        egui::pos2(x, top + 15.0),
         egui::Align2::LEFT_TOP,
         name,
         crate::fonts::light(11.0),

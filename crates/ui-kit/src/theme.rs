@@ -206,11 +206,11 @@ impl Default for Sizes {
             spacing: 6.0,
             rounding: 8.0,
             rounding_small: 4.0,
-            control_height: 24.0,
-            knob_diameter: 36.0,
-            fader_width: 22.0,
-            fader_height: 120.0,
-            meter_width: 8.0,
+            control_height: 28.0,
+            knob_diameter: 44.0,
+            fader_width: 38.0,
+            fader_height: 160.0,
+            meter_width: 6.0,
             text_size: 13.0,
             heading_size: 15.0,
             fade_time: 0.12,
@@ -262,7 +262,9 @@ impl Theme {
         };
         visuals.panel_fill = self.colors.background;
         visuals.window_fill = self.colors.surface;
-        visuals.extreme_bg_color = self.colors.well; // text field backgrounds
+        // Text fields, as in the design: raised, with a thin border that darkens when focused.
+        visuals.extreme_bg_color = self.colors.surface;
+        visuals.text_edit_bg_color = Some(self.colors.surface);
         visuals.override_text_color = Some(self.colors.text);
         visuals.selection.bg_fill = self.colors.accent.gamma_multiply(0.5);
         visuals.selection.stroke.color = self.colors.accent;
@@ -272,6 +274,19 @@ impl Theme {
         visuals.widgets.hovered.weak_bg_fill = self.colors.surface_hover;
         visuals.widgets.active.bg_fill = self.colors.surface_hover;
         visuals.widgets.active.weak_bg_fill = self.colors.surface_hover;
+        let radius = egui::CornerRadius::same(self.sizes.rounding as u8);
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = radius;
+        }
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, self.colors.border);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, self.colors.text_dim);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, self.colors.accent);
         ctx.set_visuals(visuals);
         ctx.global_style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(self.sizes.spacing, self.sizes.spacing);

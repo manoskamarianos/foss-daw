@@ -139,14 +139,14 @@ Click: bypass. Right-click: editor, remove"
         let track = &self.project.tracks()[index];
         let (mut muted, mut soloed) = (track.muted, track.soloed);
         ui.horizontal(|ui| {
-            if w::toggle(ui, &mut muted, "M")
+            if w::small_toggle(ui, &mut muted, "M", w::Tone::Mute)
                 .on_hover_text("Mute")
                 .changed()
             {
                 let command = self.project.set_mute(index, muted);
                 self.send(command);
             }
-            let solo = w::toggle(ui, &mut soloed, "S")
+            let solo = w::small_toggle(ui, &mut soloed, "S", w::Tone::Accent)
                 .on_hover_text("Solo (Ctrl+click: solo only this track)");
             if solo.changed() {
                 let exclusive = ui.input(|i| i.modifiers.command);
@@ -187,12 +187,12 @@ Click: bypass. Right-click: editor, remove"
             .resize_with(self.project.tracks().len(), MeterState::default);
         for (index, meter) in self.meters.iter_mut().enumerate() {
             if let Some(level) = levels.track(index) {
-                meter.update(level.take_peak(), level.rms(), now);
+                meter.update(level.take_peaks(), level.rms_sides(), now);
             }
         }
         let master = levels.master();
         self.master_meter
-            .update(master.take_peak(), master.rms(), now);
+            .update(master.take_peaks(), master.rms_sides(), now);
     }
 
     /// Whether any meter is moving, so the mixer needs redrawing.
@@ -228,8 +228,9 @@ fn fader_and_meter(ui: &mut Ui, gain: &mut f32, meter: Option<&mut MeterState>) 
     let mut silent = MeterState::default();
     let meter = meter.unwrap_or(&mut silent);
     ui.horizontal(|ui| {
-        w::meter(ui, meter);
+        // The fader, then its meter on the right, as in the design.
         changed = w::fader(ui, gain).on_hover_text(db_text(*gain)).changed();
+        w::meter(ui, meter);
     });
     ui.horizontal(|ui| {
         w::peak_number(ui, meter);

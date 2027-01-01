@@ -12,7 +12,7 @@ mod meter;
 mod slider;
 mod text;
 
-pub use button::{button, toggle};
+pub use button::{Tone, button, primary_button, small_toggle, toggle};
 pub use field::{number_field, text_field};
 pub use icon::{Icon, icon_button, icon_toggle, paint_icon, play_button, record_toggle, segmented};
 pub use knob::knob;

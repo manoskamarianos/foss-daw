@@ -12,28 +12,47 @@ pub const MAX_METERED_TRACKS: usize = 128;
 /// How far back the RMS average looks, in seconds. 300 ms is the usual choice.
 const RMS_WINDOW: f32 = 0.3;
 
-/// One meter's readings, as linear amplitudes: 1.0 is 0 dBFS. Stored as `f32` bits.
+/// One meter's readings, left and right, as linear amplitudes: 1.0 is 0 dBFS. Stored as
+/// `f32` bits.
 #[derive(Default)]
 pub struct Level {
-    peak: AtomicU32,
-    rms: AtomicU32,
+    peak: [AtomicU32; 2],
+    rms: [AtomicU32; 2],
 }
 
 impl Level {
     /// The highest peak since the last call, which resets it. Read this way, no peak is
     /// missed between two frames of the UI, however short it was.
-    pub fn take_peak(&self) -> f32 {
-        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    pub fn take_peaks(&self) -> [f32; 2] {
+        self.peak
+            .each_ref()
+            .map(|side| f32::from_bits(side.swap(0, Ordering::Relaxed)))
     }
 
-    /// The loudness averaged over the last 300 ms or so: closer to how loud it sounds.
+    /// The loudness of each side, averaged over the last 300 ms or so: closer to how loud
+    /// it sounds.
+    pub fn rms_sides(&self) -> [f32; 2] {
+        self.rms
+            .each_ref()
+            .map(|side| f32::from_bits(side.load(Ordering::Relaxed)))
+    }
+
+    /// The higher of the two peaks, read the same way as [`Level::take_peaks`].
+    pub fn take_peak(&self) -> f32 {
+        let [left, right] = self.take_peaks();
+        left.max(right)
+    }
+
+    /// The louder side's loudness, so a hard-panned track reads as loud as a centred one.
     pub fn rms(&self) -> f32 {
-        f32::from_bits(self.rms.load(Ordering::Relaxed))
+        let [left, right] = self.rms_sides();
+        left.max(right)
     }
 
     fn clear(&self) {
-        self.peak.store(0, Ordering::Relaxed);
-        self.rms.store(0, Ordering::Relaxed);
+        for side in self.peak.iter().chain(&self.rms) {
+            side.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -65,8 +84,8 @@ impl Levels {
 /// Measures one meter's audio on the audio thread, and reports it to its [`Level`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Meter {
-    /// The running average of the squared samples, behind the RMS reading.
-    mean_square: f32,
+    /// The running averages of the squared samples, left and right, behind the RMS readings.
+    mean_square: [f32; 2],
 }
 
 impl Meter {
@@ -85,19 +104,19 @@ impl Meter {
             return;
         }
         let frames = sums.frames as f32;
-        // The louder side, so a hard-panned track reads as loud as a centred one.
-        let block = sums.left.max(sums.right) / frames;
-        // A broken plugin's NaN or infinity would stick in the average forever.
-        if block.is_finite() {
-            // Average over about RMS_WINDOW: the old value fades out as new blocks come in.
-            let keep = (-frames / (RMS_WINDOW * sample_rate)).exp();
-            self.mean_square = self.mean_square * keep + block * (1.0 - keep);
+        // Average over about RMS_WINDOW: the old value fades out as new blocks come in.
+        let keep = (-frames / (RMS_WINDOW * sample_rate)).exp();
+        for side in 0..2 {
+            let block = sums.squares[side] / frames;
+            // A broken plugin's NaN or infinity would stick in the average forever.
+            if block.is_finite() {
+                self.mean_square[side] = self.mean_square[side] * keep + block * (1.0 - keep);
+            }
+            // Positive floats compare the same way as their bits, so `fetch_max` keeps the
+            // highest.
+            level.peak[side].fetch_max(sums.peak[side].to_bits(), Ordering::Relaxed);
+            level.rms[side].store(self.mean_square[side].sqrt().to_bits(), Ordering::Relaxed);
         }
-        // Positive floats compare the same way as their bits, so `fetch_max` keeps the highest.
-        level.peak.fetch_max(sums.peak.to_bits(), Ordering::Relaxed);
-        level
-            .rms
-            .store(self.mean_square.sqrt().to_bits(), Ordering::Relaxed);
     }
 
     /// Starts over at silence: for a track that's gone.
@@ -110,18 +129,18 @@ impl Meter {
 /// What a meter collects over one block, frame by frame.
 #[derive(Default)]
 pub(crate) struct Sums {
-    peak: f32,
-    left: f32,
-    right: f32,
+    peak: [f32; 2],
+    squares: [f32; 2],
     frames: usize,
 }
 
 impl Sums {
     pub(crate) fn add(&mut self, left: f32, right: f32) {
         // `max` skips NaN, so the peak never becomes one.
-        self.peak = self.peak.max(left.abs()).max(right.abs());
-        self.left += left * left;
-        self.right += right * right;
+        self.peak[0] = self.peak[0].max(left.abs());
+        self.peak[1] = self.peak[1].max(right.abs());
+        self.squares[0] += left * left;
+        self.squares[1] += right * right;
         self.frames += 1;
     }
 }
@@ -181,6 +200,17 @@ mod tests {
             meter.measure(&[0.0; 512], &[0.5; 512], RATE, &level);
         }
         assert!((level.rms() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn each_side_is_measured_on_its_own() {
+        let (mut meter, level) = (Meter::default(), Level::default());
+        for _ in 0..200 {
+            meter.measure(&[0.25; 512], &[0.5; 512], RATE, &level);
+        }
+        let [left, right] = level.rms_sides();
+        assert!((left - 0.25).abs() < 1e-3 && (right - 0.5).abs() < 1e-3);
+        assert_eq!(level.take_peaks(), [0.25, 0.5]);
     }
 
     #[test]

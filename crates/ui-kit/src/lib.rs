@@ -8,6 +8,7 @@
 
 pub mod anim;
 pub mod fonts;
+pub mod gradient;
 pub mod level;
 mod theme;
 mod timeline;
