@@ -5,6 +5,7 @@
 //! exactly as with egui's own widgets.
 
 mod button;
+mod dialog;
 mod field;
 mod icon;
 mod knob;
@@ -14,6 +15,7 @@ mod slider;
 mod text;
 
 pub use button::{Tone, button, primary_button, small_toggle, toggle};
+pub use dialog::dialog;
 pub use field::{number_field, text_field};
 pub use icon::{Icon, icon_button, icon_toggle, paint_icon, play_button, record_toggle, segmented};
 pub use knob::knob;

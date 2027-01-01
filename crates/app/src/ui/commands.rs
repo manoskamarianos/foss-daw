@@ -9,13 +9,19 @@
 //! other DAWs' schemes can come later, on this same table.
 
 use super::DawApp;
+use super::confirm::After;
+use super::files::Purpose;
 use super::layout::PanelKind;
 use eframe::egui::{self, Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     PlayStop,
+    NewProject,
     Save,
+    SaveAs,
+    /// Asks for an audio file, and adds it like the browser's "Add audio".
+    ImportAudio,
     Load,
     Undo,
     Redo,
@@ -42,7 +48,10 @@ impl Action {
     pub(super) fn name(self) -> String {
         match self {
             Self::PlayStop => "transport.play_stop".into(),
+            Self::NewProject => "file.new".into(),
             Self::Save => "file.save".into(),
+            Self::SaveAs => "file.save_as".into(),
+            Self::ImportAudio => "file.import_audio".into(),
             Self::Load => "file.load".into(),
             Self::Undo => "edit.undo".into(),
             Self::Redo => "edit.redo".into(),
@@ -126,7 +135,10 @@ impl Keymap {
         let none = Modifiers::NONE;
         let mut bindings = vec![
             Binding::new(none, Key::Space, Action::PlayStop),
+            Binding::new(ctrl, Key::N, Action::NewProject),
             Binding::new(ctrl, Key::S, Action::Save),
+            Binding::new(ctrl | Modifiers::SHIFT, Key::S, Action::SaveAs),
+            Binding::new(ctrl, Key::I, Action::ImportAudio),
             Binding::new(ctrl, Key::O, Action::Load),
             Binding::new(ctrl, Key::Z, Action::Undo),
             Binding::new(ctrl | Modifiers::ALT, Key::Z, Action::Undo),
@@ -199,7 +211,10 @@ impl DawApp {
         match action {
             Action::PlayStop => self.toggle_play(),
             Action::Save => self.save_project(),
-            Action::Load => self.load_project(),
+            Action::NewProject => self.guard(After::New),
+            Action::SaveAs => self.files.ask(Purpose::SaveAs),
+            Action::Load => self.guard(After::Open),
+            Action::ImportAudio => self.files.ask(Purpose::ImportAudio),
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::Metronome => {
@@ -234,7 +249,7 @@ impl DawApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
             }
             Action::ResetLayout => self.reset_layout(),
-            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Quit => self.guard(After::Quit),
         }
     }
 

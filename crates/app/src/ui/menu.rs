@@ -44,14 +44,14 @@ const GROUPS: [(&str, &[Entry]); 5] = [
     (
         "File",
         &[
-            entry("New project", None),
+            entry("New project", Some(Action::NewProject)),
             entry("New from template", None),
             entry("Open", Some(Action::Load)),
             entry("Open recent", None),
             after_rule("Save", Some(Action::Save)),
-            entry("Save as", None),
+            entry("Save as", Some(Action::SaveAs)),
             entry("Collect files and save", None),
-            after_rule("Import audio or MIDI", None),
+            after_rule("Import audio or MIDI", Some(Action::ImportAudio)),
             entry("Export", None),
             after_rule("Close project", None),
         ],

@@ -9,7 +9,7 @@ use foss_daw_ui_kit::{Theme, widgets as w};
 impl DawApp {
     /// Puts the audio file at the playhead: on the track last clicked if it's an audio
     /// track, or else on a new audio track.
-    fn add_audio(&mut self) {
+    pub(super) fn add_audio(&mut self) {
         let path = self.audio_path.trim().to_string();
         let start = self.play_start;
         let on_track = self
