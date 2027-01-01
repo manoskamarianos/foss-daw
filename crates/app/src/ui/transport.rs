@@ -3,6 +3,7 @@
 //! right.
 
 use super::commands::Action;
+use super::files::Purpose;
 use super::layout::PanelKind;
 use super::{BEATS_PER_BAR, DawApp};
 use crate::project::Ticks;
@@ -10,6 +11,7 @@ use eframe::egui::{self, Rect, Stroke, UiBuilder, vec2};
 use foss_daw_engine::Command;
 use foss_daw_ui_kit::widgets::{self as w, Icon};
 use foss_daw_ui_kit::{Theme, fonts};
+use std::path::PathBuf;
 
 /// How high the top bar is.
 pub(super) const BAR_HEIGHT: f32 = 56.0;
@@ -70,14 +72,14 @@ impl DawApp {
 
     /// The menu, the project's name, the screens, and the browser button.
     fn top_left(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(false, |ui| {
-            w::icon_button(ui, Icon::Menu).on_disabled_hover_text("Main menu: coming soon");
-        });
+        let mut open = self.menu.open;
+        let button = w::icon_toggle(ui, &mut open, Icon::Menu).on_hover_text("Main menu");
+        self.menu.button = Some((button.id, button.rect));
+        if button.clicked() {
+            self.menu.open = open;
+        }
 
-        let name = std::path::Path::new(&self.project_path)
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".to_string());
+        let name = self.project_name();
         let status = if self.project.has_unsaved_changes() {
             "Unsaved"
         } else {
@@ -299,8 +301,13 @@ impl DawApp {
         self.send(Command::Locate(self.play_start));
     }
 
+    /// Saves to the project's file, or asks where first if it has none yet.
     pub(super) fn save_project(&mut self) {
-        match self.project.save(&self.project_path) {
+        let Some(path) = &self.project_path else {
+            self.files.ask(Purpose::SaveAs);
+            return;
+        };
+        match self.project.save(&path.to_string_lossy()) {
             Ok(warnings) => {
                 self.error = None;
                 self.warnings = warnings;
@@ -309,13 +316,45 @@ impl DawApp {
         }
     }
 
-    pub(super) fn load_project(&mut self) {
-        match self.project.load(&self.project_path) {
+    /// The project's name: its file's, without `.fdaw`, or "Untitled".
+    pub(super) fn project_name(&self) -> String {
+        self.project_path
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    /// Loads the project in `path`, in place of this one.
+    pub(super) fn open_project(&mut self, path: PathBuf) {
+        match self.project.load(&path.to_string_lossy()) {
             Ok(loaded) => {
                 self.warnings = loaded.warnings;
                 self.apply(Ok(loaded.commands));
+                self.project_path = Some(path);
+                self.forget_selection();
             }
             Err(e) => self.apply(Err(e)),
         }
+    }
+
+    /// Starts over with an empty project, not saved anywhere yet.
+    pub(super) fn new_project(&mut self) {
+        self.stop();
+        let commands = self.project.clear();
+        self.apply(Ok(commands));
+        self.project_path = None;
+        self.warnings.clear();
+        self.forget_selection();
+        self.locate(0);
+    }
+
+    /// Forgets what was selected and open, for a project that's been replaced.
+    fn forget_selection(&mut self) {
+        self.selected = None;
+        self.selected_track = None;
+        self.piano_roll = None;
+        self.drag = None;
+        self.loop_drag = None;
     }
 }

@@ -298,6 +298,22 @@ impl Project {
         Ok(warnings)
     }
 
+    /// Empties the project, as a new one starts, and returns the engine commands.
+    pub fn clear(&mut self) -> Vec<Command> {
+        let mut commands = self.remove_all_tracks();
+        self.tempo = 120.0;
+        commands.push(Command::SetTempo(self.tempo));
+        self.master_gain = 1.0;
+        commands.push(Command::SetMasterGain(self.master_gain));
+        commands.push(self.set_metronome(false));
+        self.loop_range = None;
+        commands.push(self.set_looping(false));
+        commands.push(Command::SetTracks(self.build_tracks()));
+        commands.push(Command::SetMasterInserts(self.master_chain()));
+        self.reset_history(); // nothing to undo, nothing unsaved
+        commands
+    }
+
     /// Replaces this project with the one in a file, and returns the engine commands.
     ///
     /// All or nothing: everything is read and loaded first, and only if that all works is
@@ -715,6 +731,21 @@ fn insert_file(insert: &InsertSettings, state_of: &impl Fn(usize) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_starts_a_fresh_project() {
+        let mut project = Project::new(48_000.0);
+        project.add_audio_track();
+        project.set_tempo(90.0);
+        project.commit();
+
+        project.clear();
+
+        assert!(project.tracks().is_empty());
+        assert_eq!(project.tempo(), 120.0);
+        assert!(!project.can_undo(), "a new project has nothing to undo");
+        assert!(!project.has_unsaved_changes());
+    }
 
     fn temp_path(name: &str) -> String {
         std::env::temp_dir()

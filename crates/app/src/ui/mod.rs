@@ -9,7 +9,10 @@
 mod arrange;
 mod browser;
 mod commands;
+mod confirm;
+mod files;
 mod layout;
+mod menu;
 mod mixer;
 mod piano_roll;
 mod regions;
@@ -83,7 +86,16 @@ struct DawApp {
     /// The audio file the "Add audio" button loads.
     audio_path: String,
     /// The project file Save and Load use.
-    project_path: String,
+    /// Where the project is saved. `None` until it first is.
+    project_path: Option<std::path::PathBuf>,
+    /// The file dialog, while one is open.
+    files: files::FilePicker,
+    /// The "save changes?" question, while it's asked, and what waits on it.
+    confirm: Option<confirm::After>,
+    /// What to do once a "Save as" from that question has saved.
+    after_save: Option<confirm::After>,
+    /// Set once quitting is settled: the window closes.
+    quitting: bool,
     /// The last error to show the user, if any.
     error: Option<String>,
     /// Warnings from the last save or load, e.g. a plugin that lost its settings.
@@ -96,6 +108,8 @@ struct DawApp {
     focus: layout::PanelKind,
     /// Whether the computer keyboard plays notes (Ctrl+T). Off: letters are shortcuts.
     piano_keys: bool,
+    /// The main menu: whether it's open, and where.
+    menu: menu::MainMenu,
 }
 
 impl DawApp {
@@ -158,8 +172,6 @@ impl DawApp {
     }
 
     /// Puts the starting layout back.
-    // Waits for the main menu, which comes next.
-    #[allow(dead_code)]
     pub(super) fn reset_layout(&mut self) {
         self.layout = layout::Layout::preset();
     }
@@ -294,7 +306,10 @@ impl eframe::App for DawApp {
         let now = ui.input(|i| i.time);
         self.update_meters(now);
 
-        self.run_keys(ui);
+        // Not while a dialog asks something: it has the keyboard.
+        if self.confirm.is_none() {
+            self.run_keys(ui);
+        }
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
@@ -319,6 +334,10 @@ impl eframe::App for DawApp {
                 let rect = ui.max_rect();
                 self.screen(ui, rect);
             });
+        self.main_menu(ui.ctx());
+        self.poll_files(ui.ctx());
+        self.confirm_dialog(ui.ctx());
+        self.handle_close(ui.ctx());
         self.keyboard(ui);
         self.send_sequence();
         self.send_audio();
@@ -376,13 +395,18 @@ pub fn run(
         audio_layout: Vec::new(),
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
         audio_path: String::new(),
-        project_path: "project.fdaw".to_string(),
+        project_path: None,
+        files: files::FilePicker::default(),
+        confirm: None,
+        after_save: None,
+        quitting: false,
         error: None,
         warnings: layout_warning.into_iter().collect(),
         title_unsaved: false,
         keymap: commands::Keymap::fl_style(),
         focus: layout::PanelKind::Arrange,
         piano_keys: false,
+        menu: menu::MainMenu::default(),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
