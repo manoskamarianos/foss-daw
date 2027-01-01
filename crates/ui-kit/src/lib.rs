@@ -7,6 +7,8 @@
 //! This crate knows nothing about audio or projects: it's only "how things look and feel".
 
 pub mod anim;
+pub mod fonts;
+pub mod gradient;
 pub mod level;
 mod theme;
 mod timeline;

@@ -3,11 +3,13 @@
 //! Everything is drawn with our own components (`ui-kit`), never egui's defaults, so the
 //! look can change without touching these files.
 //!
-//! The layout: the transport bar on top, the browser on the left, the arrange view in the
-//! middle, and a status bar at the bottom when there's an error or warning to show.
+//! The layout: the transport bar on top, then the current screen (see `layout.rs`), and a
+//! status bar at the bottom when there's an error or warning to show.
 
 mod arrange;
 mod browser;
+mod commands;
+mod layout;
 mod mixer;
 mod piano_roll;
 mod regions;
@@ -39,22 +41,16 @@ const PIANO_KEYS: [(egui::Key, u8); 13] = [
 /// Beats in a bar. Fixed at 4/4 until the project has a time signature.
 const BEATS_PER_BAR: f64 = 4.0;
 
-/// What the bottom panel shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bottom {
-    Mixer,
-    PianoRoll,
-}
-
 struct DawApp {
     project: Project,
     handle: EngineHandle,
     playing: bool,
-    show_browser: bool,
     /// Which stretch of time the arrange view shows.
     timeline: TimelineView,
     /// Keep the playhead in view while playing, turning the page when it runs off.
     follow: bool,
+    /// The tempo being typed into the top bar, if it is.
+    tempo_edit: Option<String>,
     /// The selected region, if any.
     selected: Option<crate::project::RegionId>,
     /// The track last clicked, where "Add audio" puts its clip if it's an audio track.
@@ -71,8 +67,10 @@ struct DawApp {
     free_placement: bool,
     /// The region open in the piano roll, if any.
     piano_roll: Option<piano_roll::PianoRoll>,
-    /// What the bottom panel shows, if it's open.
-    bottom: Option<Bottom>,
+    /// The screens, and which panels are where on them.
+    layout: layout::Layout,
+    /// The layout as last saved, to tell when it needs saving again.
+    saved_layout: layout::Layout,
     /// What each track's meter shows, by track, and the master's.
     meters: Vec<MeterState>,
     master_meter: MeterState,
@@ -92,6 +90,12 @@ struct DawApp {
     warnings: Vec<String>,
     /// Whether the window title shows unsaved changes, so it's only changed when needed.
     title_unsaved: bool,
+    /// Which key runs which action.
+    keymap: commands::Keymap,
+    /// The panel last clicked in: it gets the keys that depend on where you are.
+    focus: layout::PanelKind,
+    /// Whether the computer keyboard plays notes (Ctrl+T). Off: letters are shortcuts.
+    piano_keys: bool,
 }
 
 impl DawApp {
@@ -141,31 +145,23 @@ impl DawApp {
         }
     }
 
-    /// The bottom panel: tabs to pick what it shows, then that.
-    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let mut tab = |ui: &mut egui::Ui, text: &str, which: Bottom| {
-                let mut on = self.bottom == Some(which);
-                if w::toggle(ui, &mut on, text).clicked() {
-                    self.bottom = Some(which);
-                }
-            };
-            tab(ui, "Mixer", Bottom::Mixer);
-            if self.piano_roll.is_some() {
-                tab(ui, "Piano roll", Bottom::PianoRoll);
-            }
-        });
-        ui.separator();
-        match self.bottom {
-            Some(Bottom::Mixer) => self.mixer(ui),
-            Some(Bottom::PianoRoll) => {
-                self.piano_roll(ui);
-                if self.piano_roll.is_none() {
-                    self.bottom = None; // its close button was clicked
-                }
-            }
-            None => {}
+    /// Saves the layout when it changed, once the mouse is let go (not on every frame of
+    /// dragging a divider).
+    fn save_layout(&mut self, ui: &egui::Ui) {
+        if self.layout == self.saved_layout || ui.input(|i| i.pointer.any_down()) {
+            return;
         }
+        if let Err(e) = self.layout.save() {
+            self.warnings = vec![e];
+        }
+        self.saved_layout = self.layout.clone();
+    }
+
+    /// Puts the starting layout back.
+    // Waits for the main menu, which comes next.
+    #[allow(dead_code)]
+    pub(super) fn reset_layout(&mut self) {
+        self.layout = layout::Layout::preset();
     }
 
     /// Ends an edit once it's really finished: the mouse is let go and nothing is being
@@ -181,27 +177,6 @@ impl DawApp {
             let title = if unsaved { "foss-daw •" } else { "foss-daw" };
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
-        }
-    }
-
-    /// Ctrl+Z undoes; Ctrl+Shift+Z or Ctrl+Y redoes. Not while typing: text fields have
-    /// their own undo.
-    fn undo_keys(&mut self, ui: &egui::Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
-        use egui::{Key, Modifiers};
-        let (undo, redo) = ui.input_mut(|i| {
-            // Shift first: Ctrl+Shift+Z would otherwise count as Ctrl+Z.
-            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || i.consume_key(Modifiers::COMMAND, Key::Y);
-            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
-            (undo, redo)
-        });
-        if undo {
-            self.undo();
-        } else if redo {
-            self.redo();
         }
     }
 
@@ -249,15 +224,33 @@ impl DawApp {
         });
     }
 
-    fn keyboard(&mut self, ui: &mut egui::Ui) {
-        // Letters typed into a text field are text, not notes.
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
-        // The track of the region open in the piano roll, or else the first instrument track.
+    /// The track the computer keyboard plays: the one whose region is open in the piano
+    /// roll, or else the first instrument track.
+    fn piano_track(&self) -> Option<usize> {
         let open = self.piano_roll.as_ref();
         let open_track = open.and_then(|roll| self.project.region_track(roll.region));
-        let Some(track) = open_track.or(self.project.instrument_track()) else {
+        open_track.or(self.project.instrument_track())
+    }
+
+    /// Turns the computer-keyboard piano on or off. Turning it off lets go of any held note.
+    pub(super) fn set_piano_keys(&mut self, on: bool) {
+        if self.piano_keys
+            && !on
+            && let Some(track) = self.piano_track()
+        {
+            for (_, note) in PIANO_KEYS {
+                self.send(Command::NoteOff { track, note });
+            }
+        }
+        self.piano_keys = on;
+    }
+
+    fn keyboard(&mut self, ui: &mut egui::Ui) {
+        // Off, letters are shortcuts; and letters typed into a text field are text.
+        if !self.piano_keys || ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let Some(track) = self.piano_track() else {
             return; // no instrument track yet
         };
 
@@ -270,8 +263,9 @@ impl DawApp {
                         key,
                         pressed,
                         repeat: false,
+                        modifiers,
                         ..
-                    } => {
+                    } if !(modifiers.command || modifiers.ctrl || modifiers.alt) => {
                         let (_, note) = PIANO_KEYS.iter().find(|(k, _)| k == key)?;
                         Some(if *pressed {
                             Command::NoteOn {
@@ -300,12 +294,17 @@ impl eframe::App for DawApp {
         let now = ui.input(|i| i.time);
         self.update_meters(now);
 
-        self.space_key(ui);
-        self.undo_keys(ui);
+        self.run_keys(ui);
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
-            .frame(theme.panel_frame())
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.colors.panel)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .exact_size(transport::BAR_HEIGHT)
+            .show_separator_line(false)
             .resizable(false)
             .show(ui, |ui| self.transport_bar(ui));
         if self.error.is_some() || !self.warnings.is_empty() {
@@ -314,32 +313,19 @@ impl eframe::App for DawApp {
                 .resizable(false)
                 .show(ui, |ui| self.status_bar(ui));
         }
-        let mut show_browser = self.show_browser;
-        egui::Panel::left("browser")
-            .frame(theme.panel_frame())
-            .resizable(true)
-            .default_size(theme.sizes.browser_width)
-            .size_range(160.0..=480.0)
-            // A copy, because the browser itself needs `self` (and dragging it closed sets this).
-            .show_collapsible(ui, &mut show_browser, |ui| self.browser(ui));
-        self.show_browser = show_browser;
-        if self.bottom.is_some() {
-            egui::Panel::bottom("bottom")
-                .frame(theme.panel_frame())
-                .resizable(true)
-                .default_size(theme.sizes.piano_roll_height)
-                .size_range(160.0..=800.0)
-                .show(ui, |ui| self.bottom_panel(ui));
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.colors.background))
-            .show(ui, |ui| self.arrange(ui));
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                self.screen(ui, rect);
+            });
         self.keyboard(ui);
         self.send_sequence();
         self.send_audio();
         self.finish_edit(ui);
+        self.save_layout(ui);
 
-        let meters_moving = self.bottom == Some(Bottom::Mixer) && self.meters_active();
+        let meters_moving = self.layout.shows(layout::PanelKind::Mixer) && self.meters_active();
         if self.playing || meters_moving {
             ui.ctx().request_repaint();
         } else if self.project.any_editor_open() {
@@ -365,13 +351,15 @@ pub fn run(
     theme: Theme,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let home = std::env::var("HOME").unwrap_or_default();
+    let (layout, layout_warning) = layout::Layout::load();
+    let saved_layout = layout.clone();
     let app = DawApp {
         project,
         handle,
         playing: false,
-        show_browser: true,
         timeline: TimelineView::default(),
         follow: true,
+        tempo_edit: None,
         selected: None,
         selected_track: None,
         drag: None,
@@ -380,7 +368,8 @@ pub fn run(
         play_start: 0,
         loop_drag: None,
         piano_roll: None,
-        bottom: None,
+        layout,
+        saved_layout,
         meters: Vec::new(),
         master_meter: MeterState::default(),
         sequence: Vec::new(),
@@ -389,8 +378,11 @@ pub fn run(
         audio_path: String::new(),
         project_path: "project.fdaw".to_string(),
         error: None,
-        warnings: Vec::new(),
+        warnings: layout_warning.into_iter().collect(),
         title_unsaved: false,
+        keymap: commands::Keymap::fl_style(),
+        focus: layout::PanelKind::Arrange,
+        piano_keys: false,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

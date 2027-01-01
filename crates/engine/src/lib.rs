@@ -3,7 +3,7 @@ mod meter;
 use std::f32::consts::{FRAC_PI_4, TAU};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use meter::{Level, Levels, MAX_METERED_TRACKS};
 use meter::{Meter, Sums};
@@ -537,6 +537,7 @@ pub struct EngineHandle {
     garbage: rtrb::Consumer<Garbage>,
     position: Arc<AtomicU64>,
     levels: Arc<Levels>,
+    load: Arc<AtomicU32>,
 }
 
 impl EngineHandle {
@@ -569,6 +570,12 @@ impl EngineHandle {
     /// The lates playhead position the engine reported, in frames.
     pub fn position(&self) -> u64 {
         self.position.load(Ordering::Relaxed)
+    }
+
+    /// How much of the time it has the engine uses, from 0 to 1 (and over 1 when it can't
+    /// keep up): the time a block takes to work out over the time it lasts, smoothed.
+    pub fn load(&self) -> f32 {
+        f32::from_bits(self.load.load(Ordering::Relaxed))
     }
 
     /// How loud each track and the master are right now, for the meters.
@@ -622,6 +629,9 @@ pub struct Engine {
     tail_position: Option<u64>,
     /// See [`Timeline::declick`].
     declick: Vec<f32>,
+    /// See [`EngineHandle::load`]: shared with the handle, and the running average.
+    load: Arc<AtomicU32>,
+    load_average: f32,
 }
 
 impl Engine {
@@ -631,6 +641,7 @@ impl Engine {
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_SIZE);
         let position = Arc::new(AtomicU64::new(0));
         let levels = Arc::new(Levels::new());
+        let load = Arc::new(AtomicU32::new(0));
 
         let engine = Self {
             click: Sine::new(540.0, sample_rate),
@@ -655,17 +666,32 @@ impl Engine {
             stop_tail: None,
             tail_position: None,
             declick: vec![1.0; MAX_BLOCK],
+            load: Arc::clone(&load),
+            load_average: 0.0,
         };
         let handle = EngineHandle {
             commands: command_tx,
             garbage: garbage_rx,
             position: Arc::clone(&position),
             levels,
+            load,
         };
         (engine, handle)
     }
 
     pub fn process(&mut self, buffer: &mut [f32], channels: usize) {
+        let started = std::time::Instant::now();
+        self.run(buffer, channels);
+        let lasts = (buffer.len() / channels.max(1)) as f64 / self.transport.sample_rate;
+        if lasts > 0.0 {
+            let used = (started.elapsed().as_secs_f64() / lasts) as f32;
+            self.load_average += (used - self.load_average) * 0.05;
+            self.load
+                .store(self.load_average.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn run(&mut self, buffer: &mut [f32], channels: usize) {
         while let Ok(command) = self.commands.pop() {
             match command {
                 Command::SetFrequency(frequency) => self.click.set_frequency(frequency),
