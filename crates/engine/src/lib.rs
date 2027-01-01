@@ -316,6 +316,12 @@ impl AudioClip {
         }
     }
 
+    /// Where it starts (in ticks), and the stretch of its audio that plays: (start, offset,
+    /// length).
+    pub fn placement(&self) -> (i64, u64, u64) {
+        (self.start, self.offset, self.length)
+    }
+
     /// Adds this clip's sound in the frames from timeline frame `position` on.
     fn add_to(&self, left: &mut [f32], right: &mut [f32], position: u64, timeline: &Timeline) {
         let start = timeline.transport.frame_of(self.start);
@@ -633,6 +639,12 @@ pub struct Engine {
     master_right: Vec<f32>,
     /// Frames played since playback started or jumped, up to an edge fade's length.
     since_jump: u64,
+    /// After Stop, audio clips play on for one edge fade, fading out, so stopping in the
+    /// middle of a sound doesn't click. This is where that tail is, and how many frames it has
+    /// left.
+    stop_tail: Option<(u64, u64)>,
+    /// Where this block's stop tail starts on the timeline, if it has one.
+    tail_position: Option<u64>,
     /// See [`Timeline::declick`].
     declick: Vec<f32>,
 }
@@ -665,6 +677,8 @@ impl Engine {
             master_left: vec![0.0; MAX_BLOCK],
             master_right: vec![0.0; MAX_BLOCK],
             since_jump: 0,
+            stop_tail: None,
+            tail_position: None,
             declick: vec![1.0; MAX_BLOCK],
         };
         let handle = EngineHandle {
@@ -684,10 +698,15 @@ impl Engine {
                     if !self.transport.playing {
                         self.since_jump = 0;
                     }
+                    self.stop_tail = None;
                     self.transport.playing = true;
                 }
                 Command::Stop => {
                     self.release_held_notes();
+                    if self.transport.playing {
+                        let fade = (self.transport.sample_rate * EDGE_FADE).ceil() as u64;
+                        self.stop_tail = Some((self.transport.position, fade));
+                    }
                     self.transport.playing = false;
                 }
                 Command::SetTempo(bpm) => self.transport.tempo = bpm,
@@ -938,13 +957,29 @@ impl Engine {
         if self.transport.playing {
             self.since_jump = (self.since_jump + frames as u64).min(fade.ceil() as u64);
         }
+        // Stopped: just the fade out after Stop, if it's still going.
+        self.tail_position = None;
+        if !self.transport.playing
+            && let Some((position, left)) = self.stop_tail
+        {
+            for (i, gain) in self.declick[..frames].iter_mut().enumerate() {
+                *gain = (left.saturating_sub(i as u64) as f64 / fade).min(1.0) as f32;
+            }
+            self.tail_position = Some(position);
+            let played = (frames as u64).min(left);
+            self.stop_tail = (left > played).then_some((position + played, left - played));
+        }
     }
 
     /// Renders the frames in `range` of the block starting at timeline frame `start`, on
     /// every track.
     fn render_tracks(&mut self, range: Range<usize>, start: u64) {
         let timeline = Timeline {
-            position: self.transport.playing.then_some(start + range.start as u64),
+            position: if self.transport.playing {
+                Some(start + range.start as u64)
+            } else {
+                self.tail_position.map(|p| p + range.start as u64)
+            },
             transport: &self.transport,
             fade: (self.transport.sample_rate * EDGE_FADE) as f32,
             declick: &self.declick,
@@ -1180,6 +1215,10 @@ mod tests {
         for _ in 0..200 {
             assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
         }
+        handle.send(Command::Stop).unwrap();
+        for _ in 0..3 {
+            assert_no_alloc::assert_no_alloc(|| engine.process(&mut buffer, 2));
+        }
 
         handle.collect_garbage(|_| {});
     }
@@ -1282,6 +1321,27 @@ mod tests {
         assert!(left(BEAT - 1) < 0.01, "faded out by the loop's end");
         assert_eq!(left(BEAT), 0.0, "and in again from the start");
         assert!((left(BEAT + FADE) - CENTRE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stopping_fades_the_audio_out_instead_of_cutting_it() {
+        let (mut engine, mut handle) =
+            audio_engine(vec![AudioClip::new(full(96_000), 0, 0, 96_000)]);
+        handle.send(Command::Play).unwrap();
+        engine.render(1_000, 2);
+        handle.send(Command::Stop).unwrap();
+        handle.send(Command::Locate(0)).unwrap(); // the app sends this with Stop
+
+        let audio = engine.render(1_000, 2);
+        let left = |frame: usize| audio[frame * 2];
+
+        assert!((left(0) - CENTRE).abs() < 1e-6, "no sudden drop to silence");
+        assert!((left(FADE / 2) - CENTRE / 2.0).abs() < 0.01, "half way out");
+        assert!(left(FADE - 1) < 0.01);
+        assert!(
+            audio[FADE * 2..].iter().all(|&s| s == 0.0),
+            "silent after 4 ms"
+        );
     }
 
     #[test]

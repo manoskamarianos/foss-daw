@@ -11,7 +11,7 @@
 
 use super::InsertSettings;
 use super::inserts::EffectSettings;
-use super::regions::ContentId;
+use super::regions::{AudioContent, ContentId};
 use super::{MidiContent, Project, SourceSettings, Ticks, TrackSettings};
 use foss_daw_engine::{Command, Processor, Synth, Utility};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,7 @@ pub(super) struct Snapshot {
     tracks: Vec<TrackSettings>,
     master_inserts: Vec<InsertSettings>,
     contents: HashMap<ContentId, MidiContent>,
+    audio: HashMap<ContentId, AudioContent>,
     /// Which processor was in each slot, by key.
     keys: HashMap<usize, u64>,
 }
@@ -144,6 +145,7 @@ impl Project {
             tracks: self.tracks.clone(),
             master_inserts: self.master_inserts.clone(),
             contents: self.contents.clone(),
+            audio: self.audio.clone(),
             keys: self.keys.clone(),
         }
     }
@@ -158,6 +160,7 @@ impl Project {
             || self.tracks != s.tracks
             || self.master_inserts != s.master_inserts
             || self.contents != s.contents
+            || self.audio != s.audio
             || self.keys != s.keys
     }
 
@@ -230,6 +233,7 @@ impl Project {
         self.tracks = snapshot.tracks;
         self.master_inserts = snapshot.master_inserts;
         self.contents = snapshot.contents;
+        self.audio = snapshot.audio;
         // The slots moved, so remember this state as it really is now.
         self.history.current = (self.snapshot(), number);
 
@@ -293,7 +297,7 @@ fn recipes(snapshot: &Snapshot) -> Vec<(usize, Recipe)> {
                     id: id.clone(),
                 },
             )),
-            SourceSettings::Sine { .. } | SourceSettings::Clip { .. } => {}
+            SourceSettings::Sine { .. } | SourceSettings::Audio => {}
         }
         found.extend(track.inserts.iter().map(|i| (i.slot, effect(i))));
     }
