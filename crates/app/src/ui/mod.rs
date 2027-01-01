@@ -3,11 +3,12 @@
 //! Everything is drawn with our own components (`ui-kit`), never egui's defaults, so the
 //! look can change without touching these files.
 //!
-//! The layout: the transport bar on top, the browser on the left, the arrange view in the
-//! middle, and a status bar at the bottom when there's an error or warning to show.
+//! The layout: the transport bar on top, then the current screen (see `layout.rs`), and a
+//! status bar at the bottom when there's an error or warning to show.
 
 mod arrange;
 mod browser;
+mod layout;
 mod mixer;
 mod piano_roll;
 mod regions;
@@ -39,18 +40,10 @@ const PIANO_KEYS: [(egui::Key, u8); 13] = [
 /// Beats in a bar. Fixed at 4/4 until the project has a time signature.
 const BEATS_PER_BAR: f64 = 4.0;
 
-/// What the bottom panel shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bottom {
-    Mixer,
-    PianoRoll,
-}
-
 struct DawApp {
     project: Project,
     handle: EngineHandle,
     playing: bool,
-    show_browser: bool,
     /// Which stretch of time the arrange view shows.
     timeline: TimelineView,
     /// Keep the playhead in view while playing, turning the page when it runs off.
@@ -71,8 +64,10 @@ struct DawApp {
     free_placement: bool,
     /// The region open in the piano roll, if any.
     piano_roll: Option<piano_roll::PianoRoll>,
-    /// What the bottom panel shows, if it's open.
-    bottom: Option<Bottom>,
+    /// The screens, and which panels are where on them.
+    layout: layout::Layout,
+    /// The layout as last saved, to tell when it needs saving again.
+    saved_layout: layout::Layout,
     /// What each track's meter shows, by track, and the master's.
     meters: Vec<MeterState>,
     master_meter: MeterState,
@@ -141,31 +136,34 @@ impl DawApp {
         }
     }
 
-    /// The bottom panel: tabs to pick what it shows, then that.
-    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let mut tab = |ui: &mut egui::Ui, text: &str, which: Bottom| {
-                let mut on = self.bottom == Some(which);
-                if w::toggle(ui, &mut on, text).clicked() {
-                    self.bottom = Some(which);
-                }
-            };
-            tab(ui, "Mixer", Bottom::Mixer);
-            if self.piano_roll.is_some() {
-                tab(ui, "Piano roll", Bottom::PianoRoll);
+    /// Alt+1, Alt+2… switch screens.
+    fn screen_keys(&mut self, ui: &egui::Ui) {
+        use egui::{Key, Modifiers};
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        for (index, key) in keys.into_iter().enumerate() {
+            if index < self.layout.screens.len()
+                && ui.input_mut(|i| i.consume_key(Modifiers::ALT, key))
+            {
+                self.layout.current = index;
             }
-        });
-        ui.separator();
-        match self.bottom {
-            Some(Bottom::Mixer) => self.mixer(ui),
-            Some(Bottom::PianoRoll) => {
-                self.piano_roll(ui);
-                if self.piano_roll.is_none() {
-                    self.bottom = None; // its close button was clicked
-                }
-            }
-            None => {}
         }
+    }
+
+    /// Saves the layout when it changed, once the mouse is let go (not on every frame of
+    /// dragging a divider).
+    fn save_layout(&mut self, ui: &egui::Ui) {
+        if self.layout == self.saved_layout || ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if let Err(e) = self.layout.save() {
+            self.warnings = vec![e];
+        }
+        self.saved_layout = self.layout.clone();
+    }
+
+    /// Puts the starting layout back.
+    pub(super) fn reset_layout(&mut self) {
+        self.layout = layout::Layout::preset();
     }
 
     /// Ends an edit once it's really finished: the mouse is let go and nothing is being
@@ -302,6 +300,7 @@ impl eframe::App for DawApp {
 
         self.space_key(ui);
         self.undo_keys(ui);
+        self.screen_keys(ui);
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
@@ -314,32 +313,19 @@ impl eframe::App for DawApp {
                 .resizable(false)
                 .show(ui, |ui| self.status_bar(ui));
         }
-        let mut show_browser = self.show_browser;
-        egui::Panel::left("browser")
-            .frame(theme.panel_frame())
-            .resizable(true)
-            .default_size(theme.sizes.browser_width)
-            .size_range(160.0..=480.0)
-            // A copy, because the browser itself needs `self` (and dragging it closed sets this).
-            .show_collapsible(ui, &mut show_browser, |ui| self.browser(ui));
-        self.show_browser = show_browser;
-        if self.bottom.is_some() {
-            egui::Panel::bottom("bottom")
-                .frame(theme.panel_frame())
-                .resizable(true)
-                .default_size(theme.sizes.piano_roll_height)
-                .size_range(160.0..=800.0)
-                .show(ui, |ui| self.bottom_panel(ui));
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.colors.background))
-            .show(ui, |ui| self.arrange(ui));
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                self.screen(ui, rect);
+            });
         self.keyboard(ui);
         self.send_sequence();
         self.send_audio();
         self.finish_edit(ui);
+        self.save_layout(ui);
 
-        let meters_moving = self.bottom == Some(Bottom::Mixer) && self.meters_active();
+        let meters_moving = self.layout.shows(layout::PanelKind::Mixer) && self.meters_active();
         if self.playing || meters_moving {
             ui.ctx().request_repaint();
         } else if self.project.any_editor_open() {
@@ -365,11 +351,12 @@ pub fn run(
     theme: Theme,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let home = std::env::var("HOME").unwrap_or_default();
+    let (layout, layout_warning) = layout::Layout::load();
+    let saved_layout = layout.clone();
     let app = DawApp {
         project,
         handle,
         playing: false,
-        show_browser: true,
         timeline: TimelineView::default(),
         follow: true,
         selected: None,
@@ -380,7 +367,8 @@ pub fn run(
         play_start: 0,
         loop_drag: None,
         piano_roll: None,
-        bottom: None,
+        layout,
+        saved_layout,
         meters: Vec::new(),
         master_meter: MeterState::default(),
         sequence: Vec::new(),
@@ -389,7 +377,7 @@ pub fn run(
         audio_path: String::new(),
         project_path: "project.fdaw".to_string(),
         error: None,
-        warnings: Vec::new(),
+        warnings: layout_warning.into_iter().collect(),
         title_unsaved: false,
     };
     let options = eframe::NativeOptions {

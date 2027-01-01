@@ -94,7 +94,7 @@ impl DawApp {
             }
             if response.double_clicked() && region.audio.is_none() {
                 self.piano_roll = Some(PianoRoll::open(region.id, beats(region.start)));
-                self.bottom = Some(super::Bottom::PianoRoll);
+                self.layout.reveal(super::layout::PanelKind::PianoRoll);
             }
             if response.drag_started() {
                 // Where the press began, not where the drag was noticed a few pixels later.
@@ -212,7 +212,7 @@ impl DawApp {
             return;
         }
         // A note goes first, but only if the piano roll is showing.
-        let roll_shown = self.bottom == Some(super::Bottom::PianoRoll);
+        let roll_shown = self.layout.shows(super::layout::PanelKind::PianoRoll);
         if roll_shown
             && let Some(roll) = &mut self.piano_roll
             && let Some(note) = roll.selected.take()

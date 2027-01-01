@@ -1,5 +1,6 @@
 //! The bar along the top: transport controls on the left, the project file on the right.
 
+use super::layout::PanelKind;
 use super::{BEATS_PER_BAR, DawApp};
 use crate::project::Ticks;
 use eframe::egui;
@@ -9,7 +10,24 @@ use foss_daw_ui_kit::widgets as w;
 impl DawApp {
     pub(super) fn transport_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            w::toggle(ui, &mut self.show_browser, "Browser");
+            // The screens, by number; the browser button only where there's a browser.
+            for index in 0..self.layout.screens.len() {
+                let mut on = self.layout.current == index;
+                let name = &self.layout.screens[index].name;
+                let key = format!("{} (Alt+{})", name, index + 1);
+                if w::toggle(ui, &mut on, &(index + 1).to_string())
+                    .on_hover_text(key)
+                    .clicked()
+                {
+                    self.layout.current = index;
+                }
+            }
+            if self.layout.has(PanelKind::Browser) {
+                let mut shown = self.layout.shows(PanelKind::Browser);
+                if w::toggle(ui, &mut shown, "Browser").changed() {
+                    self.layout.set_hidden(PanelKind::Browser, !shown);
+                }
+            }
             ui.add_enabled_ui(self.project.can_undo(), |ui| {
                 if w::button(ui, "Undo").clicked() {
                     self.undo();
@@ -20,10 +38,6 @@ impl DawApp {
                     self.redo();
                 }
             });
-            let mut mixer = self.bottom == Some(super::Bottom::Mixer);
-            if w::toggle(ui, &mut mixer, "Mixer").changed() {
-                self.bottom = mixer.then_some(super::Bottom::Mixer);
-            }
             ui.separator();
 
             // Lit while playing; clicking it again stops, like the space bar.
@@ -73,6 +87,9 @@ impl DawApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last one added is the leftmost.
+                if w::button(ui, "Reset layout").clicked() {
+                    self.reset_layout();
+                }
                 if w::button(ui, "Load").clicked() {
                     self.load_project();
                 }
