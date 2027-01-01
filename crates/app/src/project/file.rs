@@ -558,11 +558,7 @@ impl Project {
         &self,
         file: &AudioRegionFile,
     ) -> Result<(AudioContent, AudioSpan), String> {
-        let samples = self.load_audio(&file.path)?;
-        let content = AudioContent {
-            path: file.path.clone(),
-            samples,
-        };
+        let content = self.load_audio(&file.path)?;
         let frames = |seconds: f64| (seconds.max(0.0) * self.sample_rate as f64).round() as u64;
         let total = content.frames();
         if total == 0 {

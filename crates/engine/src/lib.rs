@@ -347,6 +347,13 @@ impl AudioClip {
     }
 }
 
+/// The same clip: the same placement, playing the same audio buffer.
+impl PartialEq for AudioClip {
+    fn eq(&self, other: &Self) -> bool {
+        self.placement() == other.placement() && Arc::ptr_eq(&self.samples, &other.samples)
+    }
+}
+
 /// What a track plays.
 pub enum Source {
     Sine(Sine),

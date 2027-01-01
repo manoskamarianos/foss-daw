@@ -57,6 +57,8 @@ struct DawApp {
     follow: bool,
     /// The selected region, if any.
     selected: Option<crate::project::RegionId>,
+    /// The track last clicked, where "Add audio" puts its clip if it's an audio track.
+    selected_track: Option<usize>,
     /// The region being dragged with the mouse, if any.
     drag: Option<regions::RegionDrag>,
     /// Where "Split here" cuts: the spot that was right-clicked.
@@ -76,8 +78,12 @@ struct DawApp {
     master_meter: MeterState,
     /// The notes the engine was last sent, to tell when they need sending again.
     sequence: Vec<NoteEvent>,
+    /// The audio clips the engine was last sent, to tell when the tracks need sending again.
+    audio_layout: Vec<Vec<foss_daw_engine::AudioClip>>,
     /// The `.clap` or `.vst3` file the "Add plugin track" button loads.
     plugin_path: String,
+    /// The audio file the "Add audio" button loads.
+    audio_path: String,
     /// The project file Save and Load use.
     project_path: String,
     /// The last error to show the user, if any.
@@ -118,6 +124,19 @@ impl DawApp {
         // Only remembered once sent, so a full queue is retried next frame.
         match self.handle.send(Command::SetSequence(sequence.clone())) {
             Ok(()) => self.sequence = sequence,
+            Err(err) => eprintln!("{err}"),
+        }
+    }
+
+    /// Sends the tracks again when the audio clips changed: an audio region was moved,
+    /// trimmed, split or deleted, or the tempo moved where they're cut.
+    fn send_audio(&mut self) {
+        let layout = self.project.audio_layout();
+        if layout == self.audio_layout {
+            return;
+        }
+        match self.handle.send(self.project.tracks_command()) {
+            Ok(()) => self.audio_layout = layout,
             Err(err) => eprintln!("{err}"),
         }
     }
@@ -317,6 +336,7 @@ impl eframe::App for DawApp {
             .show(ui, |ui| self.arrange(ui));
         self.keyboard(ui);
         self.send_sequence();
+        self.send_audio();
         self.finish_edit(ui);
 
         let meters_moving = self.bottom == Some(Bottom::Mixer) && self.meters_active();
@@ -353,6 +373,7 @@ pub fn run(
         timeline: TimelineView::default(),
         follow: true,
         selected: None,
+        selected_track: None,
         drag: None,
         split_at: 0,
         free_placement: false,
@@ -363,7 +384,9 @@ pub fn run(
         meters: Vec::new(),
         master_meter: MeterState::default(),
         sequence: Vec::new(),
+        audio_layout: Vec::new(),
         plugin_path: format!("{home}/.nix-profile/lib/clap/Surge XT.clap"),
+        audio_path: String::new(),
         project_path: "project.fdaw".to_string(),
         error: None,
         warnings: Vec::new(),

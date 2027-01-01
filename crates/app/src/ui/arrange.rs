@@ -73,6 +73,7 @@ impl DawApp {
                 }
                 // Removing changes the list, so it happens after the loop.
                 if let Some(index) = remove {
+                    self.selected_track = None; // the tracks after it move up
                     for command in self.project.remove_track(index) {
                         self.send(command);
                     }

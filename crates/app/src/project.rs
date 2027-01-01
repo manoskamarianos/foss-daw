@@ -14,7 +14,9 @@ use std::collections::HashMap;
 
 pub use inserts::{Chain, EffectSettings, InsertSettings};
 pub use notes::{MidiContent, NoteId};
-pub use regions::{AudioContent, ContentId, Region, RegionId, TICKS_PER_BEAT, Ticks};
+pub use regions::{
+    AudioContent, ContentId, PEAK_BLOCK, Region, RegionId, RegionKind, TICKS_PER_BEAT, Ticks,
+};
 
 /// What a track plays, as the app remembers it.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +204,19 @@ impl Project {
             soloed: false,
             inserts: Vec::new(),
         });
+        Command::SetTracks(self.build_tracks())
+    }
+
+    /// The clips each track plays, in track order (empty for all but audio tracks). When this
+    /// changes, the engine needs the tracks again: see [`Project::tracks_command`].
+    pub fn audio_layout(&self) -> Vec<Vec<foss_daw_engine::AudioClip>> {
+        (0..self.tracks.len())
+            .map(|t| self.audio_clips(t))
+            .collect()
+    }
+
+    /// Sends the engine the whole track list again.
+    pub fn tracks_command(&self) -> Command {
         Command::SetTracks(self.build_tracks())
     }
 

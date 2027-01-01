@@ -1,13 +1,15 @@
 //! Regions in the arrange view: drawing them, and editing them with the mouse.
 //!
-//! - Double-click an empty spot on an instrument track: a new one-bar region.
-//! - Click: select. Drag the middle: move (also onto another instrument track).
+//! - Double-click an empty spot on an instrument track: a new one-bar region. Audio
+//!   regions come from the browser's "Add audio".
+//! - Click: select. Drag the middle: move (also onto another track of the same kind).
+//! - Double-click a MIDI region: open it in the piano roll.
 //! - Drag an edge: trim. Right-click: split or delete. Delete / Backspace: delete.
 //! - Everything snaps to the grid you see; hold Alt to place freely.
 
 use super::piano_roll::PianoRoll;
 use super::{BEATS_PER_BAR, DawApp, arrange::MIN_LINE_GAP};
-use crate::project::{RegionId, TICKS_PER_BEAT, Ticks};
+use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, TICKS_PER_BEAT, Ticks};
 use eframe::egui::{self, Align2, CursorIcon, FontId, Key, Painter, Rect, Sense, Stroke, Ui};
 use foss_daw_ui_kit::{Theme, TimelineView, widgets as w};
 
@@ -49,6 +51,7 @@ impl DawApp {
         let background = ui.interact(lane, ui.scope_id().with(("lane", track)), Sense::click());
         if background.clicked() {
             self.selected = None;
+            self.selected_track = Some(track);
         }
         if background.double_clicked()
             && let Some(pos) = background.interact_pointer_pos()
@@ -60,6 +63,9 @@ impl DawApp {
         }
 
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+        if self.selected_track == Some(track) {
+            painter.rect_filled(lane, 0.0, colors.accent.gamma_multiply(0.08));
+        }
         let regions = self.project.tracks()[track].regions.clone();
         for region in regions {
             let x_range = self.timeline.x_of(beats(region.start), left)
@@ -82,10 +88,11 @@ impl DawApp {
                 };
                 ui.ctx().set_cursor_icon(icon);
             }
-            if response.clicked() {
+            if response.clicked() || response.drag_started() {
                 self.select_region(region.id);
+                self.selected_track = Some(track);
             }
-            if response.double_clicked() {
+            if response.double_clicked() && region.audio.is_none() {
                 self.piano_roll = Some(PianoRoll::open(region.id, beats(region.start)));
                 self.bottom = Some(super::Bottom::PianoRoll);
             }
@@ -138,11 +145,14 @@ impl DawApp {
                 .text(
                     rect.left_top() + egui::vec2(6.0, 4.0),
                     Align2::LEFT_TOP,
-                    "Region",
+                    self.region_name(&region),
                     FontId::proportional(theme.sizes.text_size * 0.9),
                     colors.text,
                 );
-            self.draw_note_preview(&painter, region.id, rect, left, &theme);
+            match self.project.audio_content(&region) {
+                Some(content) => self.draw_waveform(&painter, &region, content, rect, left, &theme),
+                None => self.draw_note_preview(&painter, region.id, rect, left, &theme),
+            }
         }
     }
 
@@ -221,6 +231,59 @@ impl DawApp {
         }
     }
 
+    /// What a region is labelled with: its file's name for audio.
+    fn region_name(&self, region: &Region) -> String {
+        match self.project.audio_content(region) {
+            Some(content) => std::path::Path::new(&content.path)
+                .file_name()
+                .map_or(content.path.clone(), |n| n.to_string_lossy().into_owned()),
+            None => "Region".to_string(),
+        }
+    }
+
+    /// An audio region's waveform: for each column of pixels, a line from the lowest to the
+    /// highest sample under it.
+    fn draw_waveform(
+        &self,
+        painter: &Painter,
+        region: &Region,
+        content: &AudioContent,
+        rect: Rect,
+        left: f32,
+        theme: &Theme,
+    ) {
+        let Some(span) = region.audio else {
+            return;
+        };
+        // Below the name, with a little room at the edges.
+        let inner = Rect::from_min_max(
+            rect.left_top() + egui::vec2(0.0, 18.0),
+            rect.right_bottom() - egui::vec2(0.0, 3.0),
+        );
+        let on_region = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
+        let visible = on_region.clip_rect();
+        let frames_per_beat = self.project.sample_rate() as f64 * 60.0 / self.project.tempo();
+        let start_beat = beats(region.start);
+        let frame_at = |x: f32| {
+            let beat = self.timeline.beat_at(x, left);
+            (span.offset as f64 + (beat - start_beat) * frames_per_beat).max(0.0) as u64
+        };
+        let end = span.offset + span.length;
+        let (middle, half) = (inner.center().y, inner.height() / 2.0);
+        let stroke = Stroke::new(1.0, theme.colors.note);
+        let mut x = visible.left().floor();
+        while x < visible.right() {
+            let (from, to) = (frame_at(x).max(span.offset), frame_at(x + 1.0).min(end));
+            if to > from {
+                let (low, high) = peak(content, from, to);
+                let top = middle - high.clamp(-1.0, 1.0) * half;
+                let bottom = (middle - low.clamp(-1.0, 1.0) * half).max(top + 1.0);
+                on_region.vline(x + 0.5, top..=bottom, stroke);
+            }
+            x += 1.0;
+        }
+    }
+
     /// Small bars for a region's notes, so you can see what's in it. Pitches are spread
     /// over the region's height, from its lowest note to its highest. `left` is the
     /// lane's left edge.
@@ -292,4 +355,41 @@ pub(super) fn snap(view: &TimelineView, beat: f64, round: fn(f64) -> f64, free: 
 /// How many ticks apart the grid lines `view` shows are.
 pub(super) fn grid_ticks(view: &TimelineView) -> f64 {
     view.grid_step(MIN_LINE_GAP, BEATS_PER_BAR) * TICKS_PER_BEAT as f64
+}
+
+/// The lowest and highest sample in frames `from..to` of the audio. Long stretches use the
+/// summed-up peaks, so drawing a whole song stays quick.
+fn peak(content: &AudioContent, from: u64, to: u64) -> (f32, f32) {
+    let fold = |(low, high): (f32, f32), (a, b): (f32, f32)| (low.min(a), high.max(b));
+    if to - from >= PEAK_BLOCK as u64 {
+        let blocks = from as usize / PEAK_BLOCK..(to as usize).div_ceil(PEAK_BLOCK);
+        let blocks = content.peaks.get(blocks).unwrap_or(&[]);
+        blocks.iter().copied().fold((0.0, 0.0), fold)
+    } else {
+        let samples = content
+            .samples
+            .get(from as usize * 2..to as usize * 2)
+            .unwrap_or(&[]);
+        samples.iter().map(|&s| (s, s)).fold((0.0, 0.0), fold)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks_cover_short_and_long_stretches() {
+        // A ramp from -1 to almost 1 over 1,000 frames.
+        let samples: Vec<f32> = (0..1_000)
+            .flat_map(|n| [n as f32 / 500.0 - 1.0; 2])
+            .collect();
+        let content = AudioContent::new("ramp.wav".into(), samples.into());
+
+        let (low, high) = peak(&content, 500, 510); // short: from the samples
+        assert!((low - 0.0).abs() < 1e-6 && (high - 0.018).abs() < 1e-6);
+        let (low, high) = peak(&content, 0, 1_000); // long: from the peaks
+        assert_eq!(low, -1.0);
+        assert!(high > 0.99);
+    }
 }

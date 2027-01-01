@@ -54,9 +54,31 @@ pub struct AudioSpan {
 pub struct AudioContent {
     pub path: String,
     pub samples: Arc<[f32]>,
+    /// The waveform, summed up for drawing: the lowest and highest sample of each block of
+    /// [`PEAK_BLOCK`] frames, both sides together.
+    pub peaks: Arc<[(f32, f32)]>,
 }
 
+/// How many frames each of [`AudioContent::peaks`] sums up.
+pub const PEAK_BLOCK: usize = 256;
+
 impl AudioContent {
+    pub fn new(path: String, samples: Arc<[f32]>) -> Self {
+        let peaks = samples
+            .chunks(PEAK_BLOCK * 2)
+            .map(|block| {
+                let low = block.iter().copied().fold(0.0_f32, f32::min);
+                let high = block.iter().copied().fold(0.0_f32, f32::max);
+                (low, high)
+            })
+            .collect();
+        Self {
+            path,
+            samples,
+            peaks,
+        }
+    }
+
     pub fn frames(&self) -> u64 {
         self.samples.len() as u64 / 2
     }
@@ -146,10 +168,7 @@ impl Project {
         if self.region_kind(track) != Some(RegionKind::Audio) {
             return Err("audio can only go on an audio track".to_string());
         }
-        let content = AudioContent {
-            path: path.to_string(),
-            samples: self.load_audio(path)?,
-        };
+        let content = self.load_audio(path)?;
         if content.frames() == 0 {
             return Err(format!("{path} has no audio in it"));
         }
@@ -173,11 +192,17 @@ impl Project {
     }
 
     /// Loads an audio file, or shares it if the project already has it.
-    pub(super) fn load_audio(&self, path: &str) -> Result<Arc<[f32]>, String> {
+    pub(super) fn load_audio(&self, path: &str) -> Result<AudioContent, String> {
         if let Some(loaded) = self.audio.values().find(|c| c.path == path) {
-            return Ok(Arc::clone(&loaded.samples));
+            return Ok(loaded.clone());
         }
-        crate::audio_file::load(path, self.sample_rate as u32)
+        let samples = crate::audio_file::load(path, self.sample_rate as u32)?;
+        Ok(AudioContent::new(path.to_string(), samples))
+    }
+
+    /// What an audio region plays.
+    pub fn audio_content(&self, region: &Region) -> Option<&AudioContent> {
+        self.audio.get(&region.content)
     }
 
     pub fn region(&self, id: RegionId) -> Option<&Region> {
