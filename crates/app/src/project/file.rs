@@ -6,9 +6,7 @@
 
 use super::notes::{MIN_NOTE_LENGTH, MidiContent, Note, TOP_PITCH};
 use super::regions::{MIN_REGION_LENGTH, Region, TICKS_PER_BEAT, Ticks};
-use super::{
-    Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings, load_wav,
-};
+use super::{Chain, EffectSettings, InsertSettings, Project, SourceSettings, TrackSettings};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use foss_daw_engine::{Command, Processor, Synth, Utility};
@@ -411,7 +409,7 @@ impl Project {
                 path,
                 start_seconds,
             } => {
-                let samples = load_wav(&path, self.sample_rate as u32)
+                let samples = crate::audio_file::load(&path, self.sample_rate as u32)
                     .map_err(|e| format!("track \"{}\": {e}", track.name))?;
                 LoadedSource::Ready(SourceSettings::Clip {
                     path,

@@ -2,6 +2,7 @@ use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use foss_daw_engine::{Command, Engine, EngineHandle};
 use foss_daw_ui_kit::Theme;
+mod audio_file;
 mod project;
 mod ui;
 use project::Project;

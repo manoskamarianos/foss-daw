@@ -242,7 +242,7 @@ impl Project {
     }
 
     pub fn add_clip(&mut self, path: &str, beat: f64) -> Result<Command, String> {
-        let samples = load_wav(path, self.sample_rate as u32).map_err(|e| e.to_string())?;
+        let samples = crate::audio_file::load(path, self.sample_rate as u32)?;
         let start = (beat * 60.0 / self.tempo * self.sample_rate as f64) as u64;
         let name = std::path::Path::new(path)
             .file_name()
@@ -541,41 +541,6 @@ impl Project {
     }
 }
 
-fn load_wav(path: &str, sample_rate: u32) -> Result<Arc<[f32]>, Box<dyn std::error::Error>> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-
-    if spec.sample_rate != sample_rate {
-        return Err(format!(
-            "{path} is {} Hz, but the engine runs at {sample_rate} Hz",
-            spec.sample_rate
-        )
-        .into());
-    }
-
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let max = (1_i64 << (spec.bits_per_sample - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / max))
-                .collect::<Result<_, _>>()?
-        }
-    };
-
-    let stereo: Vec<f32> = match spec.channels {
-        1 => samples.iter().flat_map(|&s| [s, s]).collect(),
-        2 => samples,
-        n => {
-            return Err(
-                format!("{path} has {n} channels; only mono and stereo are supported").into(),
-            );
-        }
-    };
-    Ok(stereo.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,7 +673,7 @@ mod tests {
         }
         writer.finalize().unwrap();
 
-        let samples = load_wav(path.to_str().unwrap(), 48_000).unwrap();
+        let samples = crate::audio_file::load(path.to_str().unwrap(), 48_000).unwrap();
         assert_eq!(&samples[..], &[0.0, 0.0, 0.5, 0.5, -0.5, -0.5]);
     }
 }
