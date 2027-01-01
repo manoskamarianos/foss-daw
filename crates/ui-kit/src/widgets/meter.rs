@@ -183,6 +183,34 @@ pub fn meter(ui: &mut Ui, state: &MeterState) -> Response {
     response
 }
 
+/// A small bar of how loud something is, like the one in a track header: the louder
+/// side's level, on the meter's scale and in its colours, with no numbers.
+pub fn level_bar(ui: &mut Ui, state: &MeterState, size: egui::Vec2) -> Response {
+    let theme = Theme::get(ui.ctx());
+    let colors = &theme.colors;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, colors.well);
+    let y_at = |drop: f32| rect.top() + rect.height() * drop;
+    let level = state.rms[0].max(state.rms[1]);
+    let top = y_at(drop_of(level));
+    let (mid, high) = (drop(-MID_DB), drop(-HIGH_DB));
+    for (from, to, color) in [
+        (mid, 1.0, colors.meter_low),
+        (high, mid, colors.meter_mid),
+        (0.0, high, colors.meter_high),
+    ] {
+        let zone = Rect::from_x_y_ranges(rect.x_range(), y_at(from).max(top)..=y_at(to));
+        if zone.height() > 0.0 {
+            painter.rect_filled(zone, 0.0, color);
+        }
+    }
+    response
+}
+
 /// The highest peak so far, in dB, red once it has gone over 0 dB. Click it to reset.
 pub fn peak_number(ui: &mut Ui, state: &mut MeterState) -> Response {
     let theme = Theme::get(ui.ctx());

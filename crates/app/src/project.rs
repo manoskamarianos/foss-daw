@@ -49,6 +49,54 @@ impl SourceSettings {
     }
 }
 
+/// What clips snap to in the arrange view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Snap {
+    /// The grid lines on screen: finer as you zoom in.
+    #[default]
+    Adaptive,
+    Bar,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    Off,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 6] = [
+        Snap::Adaptive,
+        Snap::Bar,
+        Snap::Quarter,
+        Snap::Eighth,
+        Snap::Sixteenth,
+        Snap::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Snap::Adaptive => "Adaptive",
+            Snap::Bar => "1 bar",
+            Snap::Quarter => "1/4",
+            Snap::Eighth => "1/8",
+            Snap::Sixteenth => "1/16",
+            Snap::Off => "Off",
+        }
+    }
+
+    /// How far apart the snap points are, for the fixed ones. 4/4 for now.
+    pub fn ticks(self) -> Option<Ticks> {
+        let beat = TICKS_PER_BEAT;
+        match self {
+            Snap::Bar => Some(beat * 4),
+            Snap::Quarter => Some(beat),
+            Snap::Eighth => Some(beat / 2),
+            Snap::Sixteenth => Some(beat / 4),
+            Snap::Adaptive | Snap::Off => None,
+        }
+    }
+}
+
 /// How many track colours there are to go round: the theme's palette has 8.
 pub const TRACK_COLORS: usize = 8;
 
@@ -78,6 +126,8 @@ pub struct Project {
     master_gain: f32,
     /// Whether the metronome clicks while playing.
     metronome: bool,
+    /// What clips snap to in the arrange view. Saved, but not an undo step.
+    snap: Snap,
     /// The stretch to loop, in ticks, kept even while looping is off.
     loop_range: Option<(Ticks, Ticks)>,
     looping: bool,
@@ -112,6 +162,7 @@ impl Project {
             tempo: 120.0,
             master_gain: 1.0,
             metronome: false,
+            snap: Snap::default(),
             loop_range: None,
             looping: false,
             master_inserts: Vec::new(),
@@ -143,6 +194,14 @@ impl Project {
     }
 
     // Each change updates the project and returns the commands for the engine.
+
+    pub fn snap(&self) -> Snap {
+        self.snap
+    }
+
+    pub fn set_snap(&mut self, snap: Snap) {
+        self.snap = snap;
+    }
 
     pub fn metronome(&self) -> bool {
         self.metronome

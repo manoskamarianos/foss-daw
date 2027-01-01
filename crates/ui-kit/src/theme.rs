@@ -216,7 +216,7 @@ impl Default for Sizes {
             fade_time: 0.12,
             track_height: 58.0,
             track_header_width: 247.0,
-            ruler_height: 24.0,
+            ruler_height: 40.0,
             browser_width: 240.0,
             piano_roll_height: 320.0,
             note_height: 12.0,

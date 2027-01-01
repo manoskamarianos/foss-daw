@@ -11,16 +11,21 @@ mod icon;
 mod knob;
 mod menu;
 mod meter;
+mod select;
 mod slider;
 mod text;
 
 pub use button::{Tone, button, primary_button, small_toggle, toggle};
 pub use dialog::dialog;
 pub use field::{number_field, text_field};
-pub use icon::{Icon, icon_button, icon_toggle, paint_icon, play_button, record_toggle, segmented};
+pub use icon::{
+    Icon, icon_button, icon_toggle, labelled_button, paint_icon, play_button, record_toggle,
+    segmented,
+};
 pub use knob::{knob, knob_sized};
 pub use menu::{MENU_ROW, menu_group, menu_item, menu_rule};
-pub use meter::{MeterState, cpu_meter, meter, peak_number};
+pub use meter::{MeterState, cpu_meter, level_bar, meter, peak_number};
+pub use select::select;
 pub use slider::fader;
 pub use text::{
     dim_label, error_text, heading, label, name_label, readout_cell, title_and_status, value_label,

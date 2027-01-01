@@ -10,7 +10,7 @@
 use super::commands::Action;
 use super::piano_roll::PianoRoll;
 use super::{BEATS_PER_BAR, DawApp, arrange::MIN_LINE_GAP};
-use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, TICKS_PER_BEAT, Ticks};
+use crate::project::{AudioContent, PEAK_BLOCK, Region, RegionId, Snap, TICKS_PER_BEAT, Ticks};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Painter, Rect, Sense, Stroke, Ui};
 use foss_daw_ui_kit::{Theme, TimelineView, fonts, widgets as w};
 
@@ -72,7 +72,7 @@ impl DawApp {
 
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         if self.selected_track == Some(track) {
-            painter.rect_filled(lane, 0.0, colors.accent.gamma_multiply(0.08));
+            painter.rect_filled(lane, 0.0, Color32::WHITE.gamma_multiply(0.24));
         }
         let track_color = {
             let index = usize::from(self.project.tracks()[track].color);
@@ -82,7 +82,7 @@ impl DawApp {
         for region in regions {
             let x_range = self.timeline.x_of(beats(region.start), left)
                 ..=self.timeline.x_of(beats(region.end()), left);
-            let rect = Rect::from_x_y_ranges(x_range, lane.y_range()).shrink2(egui::vec2(0.0, 4.0));
+            let rect = Rect::from_x_y_ranges(x_range, lane.y_range()).shrink2(egui::vec2(0.0, 2.0));
             if rect.right() < lane.left() || rect.left() > lane.right() {
                 continue; // off screen
             }
@@ -130,7 +130,7 @@ impl DawApp {
             }
             let delete_keys = self.keymap.keys_for(Action::Delete, ui.ctx());
             response.context_menu(|ui| {
-                ui.set_min_width(180.0);
+                ui.set_width(180.0);
                 if w::menu_item(ui, "Split here", None, true).clicked() {
                     self.project.split_region(region.id, self.split_at);
                     ui.close();
@@ -142,23 +142,17 @@ impl DawApp {
             });
 
             // As in the design: the track's colour, the name in a thin row along the top, and
-            // the sound (or notes) under it in dark ink. Selected, it gets a dark ring.
+            // the sound (or notes) under it in dark ink. Selected, it gets a dark outline.
             let selected = self.selected == Some(region.id);
+            painter.rect_filled(rect, CLIP_RADIUS, track_color);
             if selected {
                 painter.rect_stroke(
                     rect,
                     CLIP_RADIUS,
-                    Stroke::new(1.0, colors.panel),
-                    egui::StrokeKind::Outside,
-                );
-                painter.rect_stroke(
-                    rect.expand(1.0),
-                    CLIP_RADIUS + 1.0,
                     Stroke::new(2.0, colors.text),
                     egui::StrokeKind::Outside,
                 );
             }
-            painter.rect_filled(rect, CLIP_RADIUS, track_color);
             let on_clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
             on_clip.text(
                 rect.left_top() + egui::vec2(6.0, 1.0 + NAME_ROW / 2.0),
@@ -315,7 +309,13 @@ impl DawApp {
 
     /// `beat` in ticks, on the arrange view's grid. See [`snap`].
     fn snap(&self, beat: f64, round: fn(f64) -> f64) -> Ticks {
-        snap(&self.timeline, beat, round, self.free_placement)
+        snap(
+            &self.timeline,
+            beat,
+            round,
+            self.free_placement,
+            self.project.snap(),
+        )
     }
 }
 
@@ -332,14 +332,24 @@ pub(super) fn part_at(rect: Rect, x: f32) -> Part {
     }
 }
 
-/// `beat` in ticks, on the grid `view` shows (`round` picks the nearest line; `floor` the
-/// one to the left). With `free` (Alt held), it isn't snapped.
-pub(super) fn snap(view: &TimelineView, beat: f64, round: fn(f64) -> f64, free: bool) -> Ticks {
+/// `beat` in ticks, snapped as `setting` says (`round` picks the nearest point; `floor` the
+/// one to the left). Adaptive snaps to the grid `view` shows. With `free` (Alt held), or
+/// with snap off, it isn't snapped.
+pub(super) fn snap(
+    view: &TimelineView,
+    beat: f64,
+    round: fn(f64) -> f64,
+    free: bool,
+    setting: Snap,
+) -> Ticks {
     let ticks = beat * TICKS_PER_BEAT as f64;
-    if free {
-        return ticks.round() as Ticks;
-    }
-    (round(ticks / grid_ticks(view)) * grid_ticks(view)) as Ticks
+    let step = match setting {
+        _ if free => return ticks.round() as Ticks,
+        Snap::Off => return ticks.round() as Ticks,
+        Snap::Adaptive => grid_ticks(view),
+        fixed => fixed.ticks().map_or(1.0, |t| t as f64),
+    };
+    (round(ticks / step) * step) as Ticks
 }
 
 /// How many ticks apart the grid lines `view` shows are.
@@ -367,6 +377,22 @@ fn peak(content: &AudioContent, from: u64, to: u64) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapping_follows_the_setting() {
+        let view = TimelineView::default();
+        let beat = 1.3; // a little past the second beat
+        let at = |setting, free| snap(&view, beat, f64::round, free, setting);
+        assert_eq!(at(Snap::Bar, false), 0, "nearest bar is the first");
+        assert_eq!(at(Snap::Quarter, false), TICKS_PER_BEAT);
+        assert_eq!(
+            at(Snap::Sixteenth, false),
+            TICKS_PER_BEAT + TICKS_PER_BEAT / 4
+        );
+        let exact = (beat * TICKS_PER_BEAT as f64).round() as Ticks;
+        assert_eq!(at(Snap::Off, false), exact);
+        assert_eq!(at(Snap::Bar, true), exact, "Alt places freely");
+    }
 
     #[test]
     fn peaks_cover_short_and_long_stretches() {

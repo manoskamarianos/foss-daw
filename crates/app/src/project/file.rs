@@ -9,7 +9,8 @@ use super::regions::{
     AudioContent, AudioSpan, MIN_REGION_LENGTH, Region, RegionKind, TICKS_PER_BEAT, Ticks,
 };
 use super::{
-    Chain, EffectSettings, InsertSettings, Project, SourceSettings, TRACK_COLORS, TrackSettings,
+    Chain, EffectSettings, InsertSettings, Project, Snap, SourceSettings, TRACK_COLORS,
+    TrackSettings,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -41,6 +42,9 @@ struct ProjectFile {
     /// Optional, so files without it load with the metronome off.
     #[serde(default, skip_serializing_if = "is_false")]
     metronome: bool,
+    /// What clips snap to. Optional, so older files get the adaptive grid.
+    #[serde(default)]
+    snap: Snap,
     /// The loop's stretch, in ticks, and whether looping is on. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "loop")]
     loop_range: Option<LoopFile>,
@@ -285,6 +289,7 @@ impl Project {
             tempo: self.tempo,
             master_gain: self.master_gain,
             metronome: self.metronome,
+            snap: self.snap,
             loop_range: self.loop_range.map(|(start, end)| LoopFile {
                 start,
                 end,
@@ -313,6 +318,7 @@ impl Project {
         self.master_gain = 1.0;
         commands.push(Command::SetMasterGain(self.master_gain));
         commands.push(self.set_metronome(false));
+        self.snap = Snap::default();
         self.loop_range = None;
         commands.push(self.set_looping(false));
         commands.push(Command::SetTracks(self.build_tracks()));
@@ -380,6 +386,7 @@ impl Project {
         self.master_gain = file.master_gain;
         commands.push(Command::SetMasterGain(file.master_gain));
         commands.push(self.set_metronome(file.metronome));
+        self.snap = file.snap;
         let ticks_per_beat = file.ticks_per_beat.max(1);
         let convert = |t: Ticks| t * TICKS_PER_BEAT / ticks_per_beat;
         commands.push(match file.loop_range {
@@ -758,6 +765,24 @@ mod tests {
         assert_eq!(project.tempo(), 120.0);
         assert!(!project.can_undo(), "a new project has nothing to undo");
         assert!(!project.has_unsaved_changes());
+    }
+
+    #[test]
+    fn the_snap_setting_is_saved() {
+        let mut project = Project::new(48_000.0);
+        project.set_snap(Snap::Eighth);
+        let path = temp_path("snap.fdaw");
+        project.save(&path).unwrap();
+        let mut loaded = Project::new(48_000.0);
+        loaded.load(&path).unwrap();
+        assert_eq!(loaded.snap(), Snap::Eighth);
+        loaded.clear();
+        assert_eq!(
+            loaded.snap(),
+            Snap::Adaptive,
+            "a new project starts adaptive"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
