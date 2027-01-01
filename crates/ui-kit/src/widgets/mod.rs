@@ -8,6 +8,7 @@ mod button;
 mod field;
 mod icon;
 mod knob;
+mod menu;
 mod meter;
 mod slider;
 mod text;
@@ -16,6 +17,7 @@ pub use button::{Tone, button, primary_button, small_toggle, toggle};
 pub use field::{number_field, text_field};
 pub use icon::{Icon, icon_button, icon_toggle, paint_icon, play_button, record_toggle, segmented};
 pub use knob::knob;
+pub use menu::{MENU_ROW, menu_group, menu_item, menu_rule};
 pub use meter::{MeterState, cpu_meter, meter, peak_number};
 pub use slider::fader;
 pub use text::{

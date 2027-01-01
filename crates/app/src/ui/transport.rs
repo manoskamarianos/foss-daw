@@ -70,9 +70,12 @@ impl DawApp {
 
     /// The menu, the project's name, the screens, and the browser button.
     fn top_left(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(false, |ui| {
-            w::icon_button(ui, Icon::Menu).on_disabled_hover_text("Main menu: coming soon");
-        });
+        let mut open = self.menu.open;
+        let button = w::icon_toggle(ui, &mut open, Icon::Menu).on_hover_text("Main menu");
+        self.menu.button = Some((button.id, button.rect));
+        if button.clicked() {
+            self.menu.open = open;
+        }
 
         let name = std::path::Path::new(&self.project_path)
             .file_stem()

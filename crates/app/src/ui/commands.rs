@@ -26,6 +26,14 @@ pub(super) enum Action {
     Screen(usize),
     /// Turns the computer keyboard into a piano, or back.
     PianoKeys,
+    AudioTrack,
+    /// A track with the built-in synth.
+    MidiTrack,
+    /// Shows or hides the browser, switching to a screen that has one if need be.
+    Browser,
+    FullScreen,
+    ResetLayout,
+    Quit,
 }
 
 impl Action {
@@ -42,6 +50,12 @@ impl Action {
             Self::Delete => "edit.delete".into(),
             Self::Screen(index) => format!("view.screen_{}", index + 1),
             Self::PianoKeys => "keyboard.piano_keys".into(),
+            Self::AudioTrack => "create.audio_track".into(),
+            Self::MidiTrack => "create.midi_track".into(),
+            Self::Browser => "view.browser".into(),
+            Self::FullScreen => "view.full_screen".into(),
+            Self::ResetLayout => "view.reset_layout".into(),
+            Self::Quit => "file.quit".into(),
         }
     }
 }
@@ -120,6 +134,8 @@ impl Keymap {
             Binding::new(ctrl, Key::Y, Action::Redo),
             Binding::new(ctrl, Key::M, Action::Metronome),
             Binding::new(ctrl, Key::T, Action::PianoKeys),
+            Binding::new(ctrl, Key::B, Action::Browser),
+            Binding::new(none, Key::F11, Action::FullScreen),
             Binding::new(none, Key::Delete, Action::Delete).only_in(PanelKind::Arrange),
             Binding::new(none, Key::Backspace, Action::Delete).only_in(PanelKind::Arrange),
             Binding::new(none, Key::Delete, Action::Delete).only_in(PanelKind::PianoRoll),
@@ -175,11 +191,11 @@ impl DawApp {
                 .collect()
         });
         for action in pressed {
-            self.run(action);
+            self.run(action, ui.ctx());
         }
     }
 
-    pub(super) fn run(&mut self, action: Action) {
+    pub(super) fn run(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::PlayStop => self.toggle_play(),
             Action::Save => self.save_project(),
@@ -198,6 +214,27 @@ impl DawApp {
                 }
             }
             Action::PianoKeys => self.set_piano_keys(!self.piano_keys),
+            Action::AudioTrack => {
+                let command = self.project.add_audio_track();
+                self.send(command);
+            }
+            Action::MidiTrack => {
+                let result = self.project.add_synth();
+                self.apply(result);
+            }
+            Action::Browser => {
+                if self.layout.shows(PanelKind::Browser) {
+                    self.layout.set_hidden(PanelKind::Browser, true);
+                } else {
+                    self.layout.reveal(PanelKind::Browser);
+                }
+            }
+            Action::FullScreen => {
+                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+            }
+            Action::ResetLayout => self.reset_layout(),
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 

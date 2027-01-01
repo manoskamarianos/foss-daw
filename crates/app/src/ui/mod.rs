@@ -10,6 +10,7 @@ mod arrange;
 mod browser;
 mod commands;
 mod layout;
+mod menu;
 mod mixer;
 mod piano_roll;
 mod regions;
@@ -96,6 +97,8 @@ struct DawApp {
     focus: layout::PanelKind,
     /// Whether the computer keyboard plays notes (Ctrl+T). Off: letters are shortcuts.
     piano_keys: bool,
+    /// The main menu: whether it's open, and where.
+    menu: menu::MainMenu,
 }
 
 impl DawApp {
@@ -158,8 +161,6 @@ impl DawApp {
     }
 
     /// Puts the starting layout back.
-    // Waits for the main menu, which comes next.
-    #[allow(dead_code)]
     pub(super) fn reset_layout(&mut self) {
         self.layout = layout::Layout::preset();
     }
@@ -319,6 +320,7 @@ impl eframe::App for DawApp {
                 let rect = ui.max_rect();
                 self.screen(ui, rect);
             });
+        self.main_menu(ui.ctx());
         self.keyboard(ui);
         self.send_sequence();
         self.send_audio();
@@ -383,6 +385,7 @@ pub fn run(
         keymap: commands::Keymap::fl_style(),
         focus: layout::PanelKind::Arrange,
         piano_keys: false,
+        menu: menu::MainMenu::default(),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

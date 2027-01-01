@@ -86,13 +86,10 @@ impl Project {
         self.history.redo.clear();
     }
 
-    // For the main menu's Undo and Redo entries, which come next.
-    #[allow(dead_code)]
     pub fn can_undo(&self) -> bool {
         !self.history.undo.is_empty() || self.differs_from(&self.history.current.0)
     }
 
-    #[allow(dead_code)]
     pub fn can_redo(&self) -> bool {
         !self.history.redo.is_empty()
     }
