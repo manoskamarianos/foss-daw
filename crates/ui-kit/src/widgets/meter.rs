@@ -116,6 +116,36 @@ pub fn peak_number(ui: &mut Ui, state: &mut MeterState) -> Response {
     response.on_hover_text("Highest peak. Click to reset")
 }
 
+/// A small "CPU" bar: how busy the audio engine is, `load` from 0 to 1. It turns red near
+/// the top, where sound starts to break up.
+pub fn cpu_meter(ui: &mut Ui, load: f32) -> Response {
+    let theme = Theme::get(ui.ctx());
+    let colors = &theme.colors;
+    let label =
+        ui.painter()
+            .layout_no_wrap("CPU".to_owned(), crate::fonts::body(12.0), colors.text_dim);
+    let bar = egui::vec2(44.0, 5.0);
+    let size = egui::vec2(label.size().x + 7.0 + bar.x, label.size().y.max(bar.y));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    let text_top = rect.center().y - label.size().y / 2.0;
+    painter.galley(egui::pos2(rect.left(), text_top), label, colors.text_dim);
+    let track = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - bar.x, rect.center().y - bar.y / 2.0),
+        bar,
+    );
+    painter.rect_filled(track, 3.0, colors.well);
+    let fill = if load > 0.8 {
+        colors.error
+    } else {
+        colors.text_dim
+    };
+    let mut used = track;
+    used.set_width(bar.x * load.clamp(0.0, 1.0));
+    painter.rect_filled(used, 3.0, fill);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

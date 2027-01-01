@@ -49,6 +49,8 @@ struct DawApp {
     timeline: TimelineView,
     /// Keep the playhead in view while playing, turning the page when it runs off.
     follow: bool,
+    /// The tempo being typed into the top bar, if it is.
+    tempo_edit: Option<String>,
     /// The selected region, if any.
     selected: Option<crate::project::RegionId>,
     /// The track last clicked, where "Add audio" puts its clip if it's an audio track.
@@ -156,6 +158,8 @@ impl DawApp {
     }
 
     /// Puts the starting layout back.
+    // Waits for the main menu, which comes next.
+    #[allow(dead_code)]
     pub(super) fn reset_layout(&mut self) {
         self.layout = layout::Layout::preset();
     }
@@ -294,7 +298,13 @@ impl eframe::App for DawApp {
 
         // Panels go outside-in: first the edges, then the middle takes what's left.
         egui::Panel::top("transport")
-            .frame(theme.panel_frame())
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.colors.panel)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .exact_size(transport::BAR_HEIGHT)
+            .show_separator_line(false)
             .resizable(false)
             .show(ui, |ui| self.transport_bar(ui));
         if self.error.is_some() || !self.warnings.is_empty() {
@@ -349,6 +359,7 @@ pub fn run(
         playing: false,
         timeline: TimelineView::default(),
         follow: true,
+        tempo_edit: None,
         selected: None,
         selected_track: None,
         drag: None,
