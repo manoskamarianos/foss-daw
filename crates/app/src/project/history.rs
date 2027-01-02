@@ -24,6 +24,9 @@ const MAX_STEPS: usize = 200;
 pub(super) struct Snapshot {
     tempo: f64,
     master_gain: f32,
+    master_pan: f32,
+    master_width: f32,
+    master_muted: bool,
     metronome: bool,
     loop_range: Option<(Ticks, Ticks)>,
     looping: bool,
@@ -139,6 +142,9 @@ impl Project {
         Snapshot {
             tempo: self.tempo,
             master_gain: self.master_gain,
+            master_pan: self.master_pan,
+            master_width: self.master_width,
+            master_muted: self.master_muted,
             metronome: self.metronome,
             loop_range: self.loop_range,
             looping: self.looping,
@@ -154,6 +160,9 @@ impl Project {
     fn differs_from(&self, s: &Snapshot) -> bool {
         self.tempo != s.tempo
             || self.master_gain != s.master_gain
+            || self.master_pan != s.master_pan
+            || self.master_width != s.master_width
+            || self.master_muted != s.master_muted
             || self.metronome != s.metronome
             || self.loop_range != s.loop_range
             || self.looping != s.looping
@@ -227,6 +236,9 @@ impl Project {
         renumber(&mut snapshot, &new_slots);
         self.tempo = snapshot.tempo;
         self.master_gain = snapshot.master_gain;
+        self.master_pan = snapshot.master_pan;
+        self.master_width = snapshot.master_width;
+        self.master_muted = snapshot.master_muted;
         self.metronome = snapshot.metronome;
         self.loop_range = snapshot.loop_range;
         self.looping = snapshot.looping;
@@ -241,6 +253,9 @@ impl Project {
         commands.extend([
             Command::SetTempo(self.tempo),
             Command::SetMasterGain(self.master_gain),
+            Command::SetMasterPan(self.master_pan),
+            Command::SetMasterWidth(self.master_width),
+            Command::SetMasterMute(self.master_muted),
             Command::SetMetronome(self.metronome),
             self.loop_command(),
             Command::SetTracks(self.build_tracks()),

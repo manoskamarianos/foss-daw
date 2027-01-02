@@ -417,9 +417,11 @@ impl DawApp {
             self.focus = kind;
         }
         let theme = Theme::get(ui.ctx());
-        // The timeline fills its space; the other panels get the panel look, with a margin.
+        // The timeline and the mixer fill their space; the other panels get a margin.
         let (fill, margin) = match kind {
             PanelKind::Arrange => (theme.colors.background, 0.0),
+            // The mixer's strips run to the panel's edges, as in the design.
+            PanelKind::Mixer => (theme.colors.panel, 0.0),
             _ => (theme.colors.panel, theme.sizes.spacing * 1.5),
         };
         ui.painter().rect_filled(rect, 0.0, fill);

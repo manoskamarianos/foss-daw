@@ -1,4 +1,4 @@
-use super::{drag_value, fraction};
+use super::{drag_value, fraction, wheel_value};
 use crate::gradient::{self, Direction, Stop, hex, rgba};
 use crate::{Theme, anim};
 use egui::{Color32, Response, Sense, Stroke, Ui, Vec2, vec2};
@@ -18,8 +18,8 @@ const CAP: [Stop; 5] = [
 ];
 
 /// A rotary knob, drawn like the design's: a dark cap with a white pointer, and tick marks
-/// round it lit up to the value. A range from below zero to above it (like pan) lights
-/// from the middle. Drag up/down (or left/right) to turn, Shift for fine control,
+/// round it lit up to the value. A knob whose default is the middle of its range (like pan
+/// or width) lights from the middle. Drag up/down (or left/right) to turn, Shift for fine control,
 /// double-click to reset to `default`.
 pub fn knob(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, default: f32) -> Response {
     let diameter = Theme::get(ui.ctx()).sizes.knob_diameter;
@@ -39,6 +39,8 @@ pub fn knob_sized(
     let size = Vec2::splat(diameter);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     drag_value(ui, &mut response, value, &range, default, 200.0);
+    // A notch of the wheel (about 50 points) turns it a fortieth of the way.
+    wheel_value(ui, &mut response, value, &range, 0.0005);
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -49,12 +51,11 @@ pub fn knob_sized(
     let unit = diameter / 44.0;
     let painter = ui.painter();
 
-    // Which part of the sweep is lit: from the start, or from zero when the range has one.
+    // Which part of the sweep is lit: from the start, or from the middle when that's where
+    // the knob rests.
     let at = fraction(*value, &range);
-    let (start, end) = (*range.start(), *range.end());
-    let (from, to) = if start < 0.0 && end > 0.0 {
-        let zero = fraction(0.0, &range);
-        (zero.min(at), zero.max(at))
+    let (from, to) = if (fraction(default, &range) - 0.5).abs() < 1e-4 {
+        (at.min(0.5), at.max(0.5))
     } else {
         (0.0, at)
     };

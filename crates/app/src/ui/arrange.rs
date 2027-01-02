@@ -276,7 +276,7 @@ impl DawApp {
         );
         inside.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            self.mute_solo_buttons(ui, index, 23.0);
+            self.mute_solo_buttons(ui, index, 23.0, 23.0);
         });
 
         // The level bar at the right edge, and the volume knob left of it.

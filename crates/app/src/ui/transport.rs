@@ -20,14 +20,21 @@ const GAP: f32 = 12.0;
 /// The transport buttons: five 34 px ones, the 46 px Play button, and the gaps.
 const TRANSPORT_WIDTH: f32 = 5.0 * 34.0 + 46.0 + 5.0 * 4.0;
 /// The readout: bar and beat, time, tempo, meter.
+/// The space left and right of the bar's contents.
+pub(super) const BAR_MARGIN: f32 = 14.0;
+
 const DISPLAY_WIDTH: f32 = 118.0 + 84.0 + 62.0 + 48.0;
 
 impl DawApp {
     pub(super) fn transport_bar(&mut self, ui: &mut egui::Ui) {
         let theme = Theme::get(ui.ctx());
         let rect = ui.max_rect();
-        ui.painter().hline(
-            rect.x_range(),
+        // The border runs the window's full width, past the bar's side margins.
+        let mut edge = ui.painter().clone();
+        let full = rect.expand2(egui::vec2(BAR_MARGIN, 0.0));
+        edge.set_clip_rect(full);
+        edge.hline(
+            full.x_range(),
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme.colors.border),
         );

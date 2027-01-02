@@ -33,7 +33,25 @@ pub enum Tone {
 /// A small square toggle with a letter, like a track's M and S, `size` pixels square: 26
 /// in the mixer, 23 in track headers.
 pub fn small_toggle(ui: &mut Ui, on: &mut bool, text: &str, tone: Tone, size: f32) -> Response {
-    flip(draw(ui, text, Some(*on), Style::Small(tone, size)), on)
+    flip(
+        draw(ui, text, Some(*on), Style::Small(tone, size, size)),
+        on,
+    )
+}
+
+/// A [`small_toggle`] `width` wide, like the mixer's M and S, which share a strip's width.
+pub fn small_toggle_wide(
+    ui: &mut Ui,
+    on: &mut bool,
+    text: &str,
+    tone: Tone,
+    width: f32,
+    height: f32,
+) -> Response {
+    flip(
+        draw(ui, text, Some(*on), Style::Small(tone, height, width)),
+        on,
+    )
 }
 
 fn flip(mut response: Response, on: &mut bool) -> Response {
@@ -48,7 +66,8 @@ fn flip(mut response: Response, on: &mut bool) -> Response {
 enum Style {
     Primary,
     Secondary,
-    Small(Tone, f32),
+    /// A tone, a height and a width.
+    Small(Tone, f32, f32),
 }
 
 /// Shared by all of them: `on` is `None` for a plain button.
@@ -56,10 +75,10 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
     let theme = Theme::get(ui.ctx());
     let (colors, sizes) = (&theme.colors, &theme.sizes);
     let small = match style {
-        Style::Small(_, size) => Some(size),
+        Style::Small(_, height, width) => Some((height, width)),
         _ => None,
     };
-    let font = if let Some(size) = small {
+    let font = if let Some((size, _)) = small {
         fonts::strong((size * 0.46).round())
     } else {
         fonts::body(sizes.text_size)
@@ -68,8 +87,8 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
         .painter()
         // No colour of its own, so the one it's drawn with below (lit, dimmed) is used.
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let size = if let Some(size) = small {
-        vec2((galley.size().x + 10.0).max(size), size)
+    let size = if let Some((height, width)) = small {
+        vec2((galley.size().x + 10.0).max(width), height)
     } else {
         let padding = sizes.control_height * 0.5;
         vec2(galley.size().x + padding * 2.0, sizes.control_height)
@@ -89,8 +108,8 @@ fn draw(ui: &mut Ui, text: &str, on: Option<bool>, style: Style) -> Response {
         Style::Small(..) => (colors.surface, colors.text_dim),
     };
     let (lit_fill, lit_ink) = match style {
-        Style::Small(Tone::Mute, _) => (colors.mute, colors.text),
-        Style::Small(Tone::Signal, _) => (colors.error, colors.text_on_accent),
+        Style::Small(Tone::Mute, ..) => (colors.mute, colors.text),
+        Style::Small(Tone::Signal, ..) => (colors.error, colors.text_on_accent),
         _ => (colors.accent, colors.text_on_accent),
     };
     let mut fill = match style {

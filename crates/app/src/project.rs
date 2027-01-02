@@ -107,6 +107,8 @@ pub struct TrackSettings {
     pub source: SourceSettings,
     pub gain: f32,
     pub pan: f32,
+    /// Stereo width: 0 is mono, 1 as it is, 2 twice as wide.
+    pub width: f32,
     /// Silenced with its Mute button.
     pub muted: bool,
     /// Soloed: while any track is, only soloed tracks are heard.
@@ -124,6 +126,11 @@ pub struct Project {
     tempo: f64,
     /// The master fader, linear: 1.0 is 0 dB.
     master_gain: f32,
+    /// The master's balance, -1 (left) to 1 (right).
+    master_pan: f32,
+    /// The master's stereo width, as a track's.
+    master_width: f32,
+    master_muted: bool,
     /// Whether the metronome clicks while playing.
     metronome: bool,
     /// What clips snap to in the arrange view. Saved, but not an undo step.
@@ -161,6 +168,9 @@ impl Project {
             sample_rate,
             tempo: 120.0,
             master_gain: 1.0,
+            master_pan: 0.0,
+            master_width: 1.0,
+            master_muted: false,
             metronome: false,
             snap: Snap::default(),
             loop_range: None,
@@ -250,6 +260,33 @@ impl Project {
         Command::SetMasterGain(gain)
     }
 
+    pub fn master_pan(&self) -> f32 {
+        self.master_pan
+    }
+
+    pub fn set_master_pan(&mut self, pan: f32) -> Command {
+        self.master_pan = pan;
+        Command::SetMasterPan(pan)
+    }
+
+    pub fn master_width(&self) -> f32 {
+        self.master_width
+    }
+
+    pub fn set_master_width(&mut self, width: f32) -> Command {
+        self.master_width = width;
+        Command::SetMasterWidth(width)
+    }
+
+    pub fn master_muted(&self) -> bool {
+        self.master_muted
+    }
+
+    pub fn set_master_mute(&mut self, muted: bool) -> Command {
+        self.master_muted = muted;
+        Command::SetMasterMute(muted)
+    }
+
     pub fn set_tempo(&mut self, bpm: f64) -> Command {
         self.tempo = bpm;
         // Audio keeps its speed, so its length in beats changes.
@@ -270,6 +307,7 @@ impl Project {
             source: SourceSettings::Sine { frequency },
             gain: 0.2,
             pan: 0.0,
+            width: 1.0,
             regions: Vec::new(),
             muted: false,
             soloed: false,
@@ -305,6 +343,7 @@ impl Project {
             source: SourceSettings::Audio,
             gain: 1.0,
             pan: 0.0,
+            width: 1.0,
             regions: Vec::new(),
             muted: false,
             soloed: false,
@@ -529,6 +568,11 @@ impl Project {
         Command::SetPan { track, pan }
     }
 
+    pub fn set_width(&mut self, track: usize, width: f32) -> Command {
+        self.tracks[track].width = width;
+        Command::SetWidth { track, width }
+    }
+
     /// How many slots `take_slot` can still hand out.
     fn slots_available(&self) -> usize {
         self.free_slots.len() + (MAX_SLOTS - self.next_slot)
@@ -567,6 +611,7 @@ impl Project {
             source,
             gain,
             pan: 0.0,
+            width: 1.0,
             regions: Vec::new(),
             muted: false,
             soloed: false,
@@ -597,6 +642,7 @@ impl Project {
                 Track::new(source)
                     .with_gain(s.gain)
                     .with_pan(s.pan)
+                    .with_width(s.width)
                     .with_mute(self.is_silenced(index))
                     .with_inserts(s.inserts.iter().map(InsertSettings::engine).collect())
             })

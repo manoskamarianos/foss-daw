@@ -1,4 +1,4 @@
-use super::drag_value;
+use super::{drag_value, wheel_value};
 use crate::gradient::{self, Direction, Stop, hex, rgba};
 use crate::level::{db_to_gain, gain_to_position, position_to_gain};
 use crate::{Theme, anim};
@@ -15,7 +15,10 @@ const MINOR_TICKS: [f32; 19] = [
 ];
 
 /// How tall the fader's cap is.
-const HANDLE_HEIGHT: f32 = 40.0;
+const HANDLE_HEIGHT: f32 = 44.0;
+/// How far the wheel moves the fader, along its scale, per point scrolled: a notch
+/// (about 50 points) is about 1 dB near 0 dB.
+const WHEEL_STEP: f32 = 0.0005;
 
 /// The cap top to bottom, with its ridges: the design's `linear-gradient`.
 const CAP: [Stop; 12] = [
@@ -47,9 +50,15 @@ const CAP_SIDES: [Stop; 6] = [
 /// on the console scale from [`crate::level`]: up to +6 dB, 0 dB about ¾ of the way up.
 /// Drag to move, Shift for fine control, double-click to go back to 0 dB.
 pub fn fader(ui: &mut Ui, gain: &mut f32) -> Response {
+    let height = Theme::get(ui.ctx()).sizes.fader_height;
+    fader_sized(ui, gain, height)
+}
+
+/// A [`fader`] `height` points tall, for a mixer that grows with its window.
+pub fn fader_sized(ui: &mut Ui, gain: &mut f32, height: f32) -> Response {
     let theme = Theme::get(ui.ctx());
     let (colors, sizes) = (&theme.colors, &theme.sizes);
-    let size = vec2(sizes.fader_width, sizes.fader_height);
+    let size = vec2(sizes.fader_width, height);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
     // Dragging moves along the scale, not the gain, so every part of it feels the same.
@@ -60,8 +69,9 @@ pub fn fader(ui: &mut Ui, gain: &mut f32) -> Response {
         &mut position,
         &(0.0..=1.0),
         gain_to_position(1.0),
-        sizes.fader_height - HANDLE_HEIGHT,
+        height,
     );
+    wheel_value(ui, &mut response, &mut position, &(0.0..=1.0), WHEEL_STEP);
     if response.changed() {
         *gain = position_to_gain(position);
     }
@@ -69,10 +79,10 @@ pub fn fader(ui: &mut Ui, gain: &mut f32) -> Response {
     if ui.is_rect_visible(rect) {
         let hover = anim::fade(ui, response.id.with("hover"), response.hovered());
         let painter = ui.painter();
-        // The handle's middle travels from half a handle above the bottom to half below
-        // the top, so it never sticks out.
+        // As in the design: the groove runs the fader's full height, like the meter beside
+        // it, and the handle's middle travels all of it, so the handle sticks out at the ends.
         let handle_size = vec2(26.0 * rect.width() / 38.0, HANDLE_HEIGHT);
-        let travel = rect.shrink2(vec2(0.0, handle_size.y / 2.0));
+        let travel = rect;
         let y_of = |position: f32| travel.bottom() - travel.height() * position;
         let level_y = y_of(position);
 

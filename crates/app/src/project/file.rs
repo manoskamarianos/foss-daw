@@ -39,6 +39,15 @@ struct ProjectFile {
     /// The master fader, linear. Optional, so files without it load at 0 dB.
     #[serde(default = "unity")]
     master_gain: f32,
+    /// The master's balance. Optional, so files without it load centred.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    master_pan: f32,
+    /// The master's stereo width. Optional, so files without it load as they sound.
+    #[serde(default = "unity", skip_serializing_if = "is_unity")]
+    master_width: f32,
+    /// Optional, so files without it load with the master on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    master_muted: bool,
     /// Optional, so files without it load with the metronome off.
     #[serde(default, skip_serializing_if = "is_false")]
     metronome: bool,
@@ -55,6 +64,14 @@ struct ProjectFile {
     /// The master's effects. Optional, so files without them still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     master_inserts: Vec<InsertFile>,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_unity(value: &f32) -> bool {
+    *value == 1.0
 }
 
 fn unity() -> f32 {
@@ -74,6 +91,9 @@ struct TrackFile {
     name: String,
     gain: f32,
     pan: f32,
+    /// Optional, so files without it load as they sound.
+    #[serde(default = "unity", skip_serializing_if = "is_unity")]
+    width: f32,
     /// Optional, so files without them load unmuted and unsoloed.
     #[serde(default, skip_serializing_if = "is_false")]
     muted: bool,
@@ -213,6 +233,7 @@ struct LoadedTrack {
     color: Option<u8>,
     gain: f32,
     pan: f32,
+    width: f32,
     muted: bool,
     soloed: bool,
     source: LoadedSource,
@@ -258,6 +279,7 @@ impl Project {
                 color: Some(track.color),
                 gain: track.gain,
                 pan: track.pan,
+                width: track.width,
                 muted: track.muted,
                 soloed: track.soloed,
                 inserts: track
@@ -288,6 +310,9 @@ impl Project {
             version: VERSION,
             tempo: self.tempo,
             master_gain: self.master_gain,
+            master_pan: self.master_pan,
+            master_width: self.master_width,
+            master_muted: self.master_muted,
             metronome: self.metronome,
             snap: self.snap,
             loop_range: self.loop_range.map(|(start, end)| LoopFile {
@@ -317,6 +342,9 @@ impl Project {
         commands.push(Command::SetTempo(self.tempo));
         self.master_gain = 1.0;
         commands.push(Command::SetMasterGain(self.master_gain));
+        commands.push(self.set_master_pan(0.0));
+        commands.push(self.set_master_width(1.0));
+        commands.push(self.set_master_mute(false));
         commands.push(self.set_metronome(false));
         self.snap = Snap::default();
         self.loop_range = None;
@@ -385,6 +413,9 @@ impl Project {
         commands.push(Command::SetTempo(file.tempo));
         self.master_gain = file.master_gain;
         commands.push(Command::SetMasterGain(file.master_gain));
+        commands.push(self.set_master_pan(file.master_pan));
+        commands.push(self.set_master_width(file.master_width));
+        commands.push(self.set_master_mute(file.master_muted));
         commands.push(self.set_metronome(file.metronome));
         self.snap = file.snap;
         let ticks_per_beat = file.ticks_per_beat.max(1);
@@ -435,6 +466,7 @@ impl Project {
                 source,
                 gain: track.gain,
                 pan: track.pan,
+                width: track.width,
                 regions: Vec::new(),
                 muted: track.muted,
                 soloed: track.soloed,
@@ -489,6 +521,7 @@ impl Project {
             color: track.color,
             gain: track.gain,
             pan: track.pan,
+            width: track.width,
             muted: track.muted,
             soloed: track.soloed,
             source,
@@ -842,7 +875,11 @@ mod tests {
         project.add_synth().unwrap();
         project.set_gain(0, 0.7);
         project.set_pan(2, -0.5);
+        project.set_width(2, 0.5);
         project.set_master_gain(0.5);
+        project.set_master_pan(-0.25);
+        project.set_master_width(1.5);
+        project.set_master_mute(true);
         project.set_metronome(true);
         project.set_loop_range(4 * TICKS_PER_BEAT, 8 * TICKS_PER_BEAT);
         project.set_looping(false);
@@ -854,16 +891,19 @@ mod tests {
 
         assert_eq!(loaded.tempo(), 140.0);
         assert_eq!(loaded.master_gain(), 0.5);
+        assert_eq!(loaded.master_pan(), -0.25);
+        assert_eq!(loaded.master_width(), 1.5);
+        assert!(loaded.master_muted());
         assert!(loaded.metronome());
         assert_eq!(
             loaded.loop_range(),
             Some((4 * TICKS_PER_BEAT, 8 * TICKS_PER_BEAT))
         );
         assert!(!loaded.looping(), "the loop was saved switched off");
-        let summary = |p: &Project| -> Vec<(String, f32, f32)> {
+        let summary = |p: &Project| -> Vec<(String, f32, f32, f32)> {
             p.tracks()
                 .iter()
-                .map(|t| (t.name.clone(), t.gain, t.pan))
+                .map(|t| (t.name.clone(), t.gain, t.pan, t.width))
                 .collect()
         };
         assert_eq!(summary(&loaded), summary(&project));
