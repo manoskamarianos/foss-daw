@@ -43,6 +43,8 @@ const PIANO_KEYS: [(egui::Key, u8); 13] = [
 
 /// Beats in a bar. Fixed at 4/4 until the project has a time signature.
 const BEATS_PER_BAR: f64 = 4.0;
+/// How long the mouse wheel must rest before its changes become an undo step, in seconds.
+const WHEEL_PAUSE: f64 = 0.4;
 
 struct DawApp {
     project: Project,
@@ -58,6 +60,10 @@ struct DawApp {
     selected: Option<crate::project::RegionId>,
     /// The track last clicked, where "Add audio" puts its clip if it's an audio track.
     selected_track: Option<usize>,
+    /// Whether the master strip is selected in the mixer. Only while no track is.
+    master_selected: bool,
+    /// When the mouse wheel last turned, in seconds, so a burst of it is one undo step.
+    last_wheel: f64,
     /// The region being dragged with the mouse, if any.
     drag: Option<regions::RegionDrag>,
     /// Where "Split here" cuts: the spot that was right-clicked.
@@ -177,9 +183,22 @@ impl DawApp {
     }
 
     /// Ends an edit once it's really finished: the mouse is let go and nothing is being
-    /// typed. So a whole drag, or a whole typed value, is one undo step.
+    /// typed, and the mouse wheel has rested. So a whole drag, a whole typed value or a
+    /// burst of wheel steps is one undo step.
     fn finish_edit(&mut self, ui: &egui::Ui) {
-        let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
+        // A burst of mouse-wheel steps (on a fader, say) is one undo step, like a drag.
+        let (now, wheeled) = ui.input(|i| {
+            let wheel = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. });
+            (i.time, i.raw.events.iter().any(wheel))
+        });
+        if wheeled {
+            self.last_wheel = now;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_PAUSE));
+        }
+        let wheeling = now - self.last_wheel < WHEEL_PAUSE;
+        let busy =
+            ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input() || wheeling;
         if !busy {
             self.project.commit();
         }
@@ -316,7 +335,7 @@ impl eframe::App for DawApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme.colors.panel)
-                    .inner_margin(egui::Margin::symmetric(14, 0)),
+                    .inner_margin(egui::Margin::symmetric(transport::BAR_MARGIN as i8, 0)),
             )
             .exact_size(transport::BAR_HEIGHT)
             .show_separator_line(false)
@@ -384,6 +403,8 @@ pub fn run(
         tempo_edit: None,
         selected: None,
         selected_track: None,
+        master_selected: false,
+        last_wheel: f64::NEG_INFINITY,
         drag: None,
         split_at: 0,
         free_placement: false,

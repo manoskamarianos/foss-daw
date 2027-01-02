@@ -344,6 +344,8 @@ pub struct Track {
     source: Source,
     gain: f32,
     pan: f32,
+    /// Stereo width: 0 is mono, 1 leaves the sound as it is, 2 doubles the sides.
+    width: f32,
     /// Silenced: it still runs (an instrument keeps its notes going), but nothing comes out.
     muted: bool,
     /// Effects run on the track's sound, in order, before the fader.
@@ -359,6 +361,7 @@ impl Track {
             source,
             gain: 0.2,
             pan: 0.0,
+            width: 1.0,
             muted: false,
             inserts: Vec::new(),
             left: vec![0.0; MAX_BLOCK],
@@ -369,6 +372,12 @@ impl Track {
     /// Sets the pan when building a track.
     pub fn with_pan(mut self, pan: f32) -> Self {
         self.pan = pan;
+        self
+    }
+
+    /// Sets the stereo width when building a track.
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = width;
         self
     }
 
@@ -437,6 +446,7 @@ impl Track {
 
         // Effects run even when stopped, so a reverb's tail rings out.
         run_chain(&self.inserts, slots, left, right);
+        widen(left, right, self.width);
 
         let angle = (self.pan + 1.0) * FRAC_PI_4;
         let gain = if self.muted { 0.0 } else { self.gain };
@@ -447,6 +457,20 @@ impl Track {
         for sample in right.iter_mut() {
             *sample *= right_gain;
         }
+    }
+}
+
+/// Changes how wide the sound is, in place: the difference between the sides (the "side")
+/// is scaled by `width`, and what they share (the "mid") stays. 0 makes it mono.
+fn widen(left: &mut [f32], right: &mut [f32], width: f32) {
+    if width == 1.0 {
+        return;
+    }
+    let width = width.clamp(0.0, 2.0);
+    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+        let mid = (*l + *r) * 0.5;
+        let side = (*l - *r) * 0.5 * width;
+        (*l, *r) = (mid + side, mid - side);
     }
 }
 
@@ -499,8 +523,19 @@ pub enum Command {
         track: usize,
         pan: f32,
     },
+    /// A track's stereo width, from 0 (mono) to 2. At 1 the sound passes unchanged.
+    SetWidth {
+        track: usize,
+        width: f32,
+    },
     /// The master fader: scales everything that goes to the speakers (1.0 is 0 dB).
     SetMasterGain(f32),
+    /// The master's balance, from -1 (left) to 1 (right). At 0 both sides pass unchanged.
+    SetMasterPan(f32),
+    /// The master's stereo width, as [`Command::SetWidth`].
+    SetMasterWidth(f32),
+    /// Silences everything that goes to the speakers, the metronome included.
+    SetMasterMute(bool),
     /// Replaces the master's effects, which run on the mix before the master fader.
     /// The old list goes back to the main thread to be freed.
     SetMasterInserts(Vec<Insert>),
@@ -612,6 +647,9 @@ pub struct Engine {
     meters: [Meter; MAX_METERED_TRACKS],
     master_meter: Meter,
     master_gain: f32,
+    master_pan: f32,
+    master_width: f32,
+    master_muted: bool,
     metronome: bool,
     /// The stretch to loop, in ticks, if looping is on.
     loop_range: Option<(i64, i64)>,
@@ -657,6 +695,9 @@ impl Engine {
             meters: [Meter::default(); MAX_METERED_TRACKS],
             master_meter: Meter::default(),
             master_gain: 1.0,
+            master_pan: 0.0,
+            master_width: 1.0,
+            master_muted: false,
             metronome: false,
             loop_range: None,
             master_inserts: Vec::new(),
@@ -770,6 +811,9 @@ impl Engine {
                     }
                 }
                 Command::SetMasterGain(gain) => self.master_gain = gain,
+                Command::SetMasterPan(pan) => self.master_pan = pan,
+                Command::SetMasterWidth(width) => self.master_width = width,
+                Command::SetMasterMute(muted) => self.master_muted = muted,
                 Command::SetMasterInserts(inserts) => {
                     let old = std::mem::replace(&mut self.master_inserts, inserts);
                     self.throw_away(Garbage::Inserts(old));
@@ -782,6 +826,11 @@ impl Engine {
                 Command::SetPan { track, pan } => {
                     if let Some(t) = self.tracks.get_mut(track) {
                         t.pan = pan;
+                    }
+                }
+                Command::SetWidth { track, width } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.width = width;
                     }
                 }
                 Command::NoteOn {
@@ -899,13 +948,15 @@ impl Engine {
             master_left,
             master_right,
         );
+        widen(master_left, master_right, self.master_width);
 
         // 3. The master fader, then the metronome (which stays out of the effects), frame by
         //    frame into the sound card's buffer.
+        let (left_gain, right_gain) = self.master_gains();
         let mut master = Sums::default();
         for (i, frame) in block.chunks_mut(channels).enumerate() {
-            let mut left = self.master_left[i] * self.master_gain;
-            let mut right = self.master_right[i] * self.master_gain;
+            let mut left = self.master_left[i] * left_gain;
+            let mut right = self.master_right[i] * right_gain;
 
             if self.transport.playing {
                 if self.metronome && self.transport.is_on_beat() {
@@ -915,11 +966,24 @@ impl Engine {
                 }
                 self.transport.position += 1;
             }
+            if self.master_muted {
+                (left, right) = (0.0, 0.0);
+            }
             master.add(left, right);
             write_frame(frame, left, right);
         }
         self.master_meter
             .report(&master, sample_rate, self.levels.master());
+    }
+
+    /// The master fader and balance, for the left and right sides. Balance, not the
+    /// tracks' pan: the mix is already stereo, so the centre leaves both sides as they are,
+    /// and turning right only turns the left side down.
+    fn master_gains(&self) -> (f32, f32) {
+        let pan = self.master_pan.clamp(-1.0, 1.0);
+        let left = if pan > 0.0 { 1.0 - pan } else { 1.0 };
+        let right = if pan < 0.0 { 1.0 + pan } else { 1.0 };
+        (self.master_gain * left, self.master_gain * right)
     }
 
     /// How many frames until the loop's end, if it's looping and playback hasn't passed the
@@ -1439,6 +1503,51 @@ mod tests {
             (handle.levels().track(0).unwrap().rms() - side).abs() < 1e-3,
             "the track meter is before the master fader"
         );
+    }
+
+    #[test]
+    fn the_master_balance_and_mute() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        handle
+            .send(Command::SetTracks(vec![loud_clip().with_gain(1.0)]))
+            .unwrap();
+        handle.send(Command::SetMasterPan(0.5)).unwrap();
+        handle.send(Command::Play).unwrap();
+        let audio = engine.render(48_000, 2);
+        let side = std::f32::consts::FRAC_1_SQRT_2;
+        let (left, right) = (audio[30_000 * 2], audio[30_000 * 2 + 1]);
+        assert!(
+            (left - 0.5 * side).abs() < 1e-6,
+            "turning right halves the left"
+        );
+        assert!((right - side).abs() < 1e-6, "and leaves the right as it is");
+
+        handle.send(Command::SetMasterMute(true)).unwrap();
+        let audio = engine.render(48_000, 2);
+        assert!(audio.iter().all(|s| *s == 0.0), "muted, nothing comes out");
+    }
+
+    #[test]
+    fn width_scales_the_difference_between_the_sides() {
+        let (mut left, mut right) = ([1.0, 0.5], [0.0, 0.5]);
+        widen(&mut left, &mut right, 0.0);
+        assert_eq!((left, right), ([0.5, 0.5], [0.5, 0.5]), "0 is mono");
+
+        let (mut left, mut right) = ([1.0], [0.0]);
+        widen(&mut left, &mut right, 2.0);
+        assert_eq!((left, right), ([1.5], [-0.5]), "2 doubles the sides");
+    }
+
+    #[test]
+    fn the_master_width_runs_on_the_mix() {
+        let (mut engine, mut handle) = Engine::new(48_000.0);
+        let hard_left = loud_clip().with_gain(1.0).with_pan(-1.0);
+        handle.send(Command::SetTracks(vec![hard_left])).unwrap();
+        handle.send(Command::SetMasterWidth(0.0)).unwrap();
+        handle.send(Command::Play).unwrap();
+        let audio = engine.render(48_000, 2);
+        let (left, right) = (audio[30_000 * 2], audio[30_000 * 2 + 1]);
+        assert!((left - 0.5).abs() < 1e-6 && (right - 0.5).abs() < 1e-6);
     }
 
     /// An effect that adds a fixed amount to every sample, so the order of a chain shows.

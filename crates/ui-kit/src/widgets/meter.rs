@@ -15,14 +15,17 @@ const FALL_DB_PER_SECOND: f32 = 20.0;
 const MID_DB: f32 = -12.0;
 /// ...amber up to here, and red above.
 const HIGH_DB: f32 = -3.0;
-/// The scale's numbered marks, in dB below 0.
-const MARKS: [f32; 15] = [
-    0.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0,
+/// The scale's numbered marks, in dB below 0. The first, −3, is +3 dB: room above 0 dB,
+/// since tracks don't distort there; only what goes out to the speakers does.
+const MARKS: [f32; 16] = [
+    -3.0, 0.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0,
 ];
 /// The widths, left to right: numbers, gap, ticks, gap, then the housing of two bars.
 const NUMBERS: f32 = 14.0;
 const TICKS: f32 = 6.0;
 const GAP: f32 = 3.0;
+/// How far apart the scale's numbers must be to be drawn.
+const NUMBER_ROOM: f32 = 11.0;
 
 /// What a meter shows, kept between frames. Feed it the engine's readings once a frame
 /// with [`MeterState::update`].
@@ -74,10 +77,15 @@ impl MeterState {
     }
 }
 
+/// How far above 0 dB the meter goes.
+const OVER_DB: f32 = 3.0;
+
 /// How far down from the top `below` dB under 0 sits, from 0 to 1: the design's scale,
-/// with more room for the loud end, where mixing happens.
+/// with more room for the loud end, where mixing happens. Above 0 dB, up to +3, it goes on
+/// with the spacing of the top part.
 fn drop(below: f32) -> f32 {
-    let d = below.max(0.0);
+    let d = below.max(-OVER_DB);
+    let over = OVER_DB * 53.5 / 24.0;
     let percent = if d <= 24.0 {
         d * 53.5 / 24.0
     } else if d <= 30.0 {
@@ -87,7 +95,7 @@ fn drop(below: f32) -> f32 {
     } else {
         (92.5 + (d - 50.0) * 0.75).min(100.0)
     };
-    percent / 100.0
+    (percent + over) / (100.0 + over)
 }
 
 /// How far down from the top a linear `gain` sits.
@@ -107,9 +115,15 @@ pub fn meter_width(ui: &Ui) -> f32 {
 
 /// Draws a meter, as tall as the fader so the two stand side by side.
 pub fn meter(ui: &mut Ui, state: &MeterState) -> Response {
+    let height = Theme::get(ui.ctx()).sizes.fader_height;
+    meter_sized(ui, state, height)
+}
+
+/// A [`meter`] `height` points tall, to stand beside a [`super::fader_sized`].
+pub fn meter_sized(ui: &mut Ui, state: &MeterState, height: f32) -> Response {
     let theme = Theme::get(ui.ctx());
     let (colors, sizes) = (&theme.colors, &theme.sizes);
-    let size = vec2(meter_width(ui), sizes.fader_height);
+    let size = vec2(meter_width(ui), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if !ui.is_rect_visible(rect) {
         return response;
@@ -121,20 +135,32 @@ pub fn meter(ui: &mut Ui, state: &MeterState) -> Response {
     let numbers_right = rect.left() + NUMBERS;
     let ticks = rect.left() + NUMBERS + GAP;
     let font = FontId::new(10.0, egui::FontFamily::Name("Geist Mono Regular".into()));
+    // On a short meter, numbers that would touch the one above are left out (their ticks
+    // stay), and so are the small ticks when they'd run together.
+    let mut last_number = f32::NEG_INFINITY;
     for mark in MARKS {
         let y = y_at(drop(mark));
+        painter.hline(ticks..=ticks + TICKS, y, Stroke::new(1.25, colors.text_dim));
+        if y - last_number < NUMBER_ROOM {
+            continue;
+        }
+        last_number = y;
         painter.text(
             pos2(numbers_right, y),
             Align2::RIGHT_CENTER,
-            format!("{mark:.0}"),
+            if mark < 0.0 {
+                format!("+{:.0}", -mark)
+            } else {
+                format!("{mark:.0}")
+            },
             font.clone(),
             colors.text_dim,
         );
-        painter.hline(ticks..=ticks + TICKS, y, Stroke::new(1.25, colors.text_dim));
     }
-    for db in 0..=60 {
+    let dense = y_at(drop(1.0)) - y_at(drop(0.0)) < 3.0;
+    for db in -(OVER_DB as i32)..=60 {
         let db = db as f32;
-        if !MARKS.contains(&db) {
+        if !dense && !MARKS.contains(&db) {
             painter.hline(
                 ticks + 3.0..=ticks + TICKS,
                 y_at(drop(db)),
@@ -214,13 +240,13 @@ pub fn level_bar(ui: &mut Ui, state: &MeterState, size: egui::Vec2) -> Response 
 /// The highest peak so far, in dB, red once it has gone over 0 dB. Click it to reset.
 pub fn peak_number(ui: &mut Ui, state: &mut MeterState) -> Response {
     let theme = Theme::get(ui.ctx());
-    let (colors, sizes) = (&theme.colors, &theme.sizes);
+    let colors = &theme.colors;
     let color = if state.max >= 1.0 {
         colors.meter_high
     } else {
         colors.text_dim
     };
-    let font = FontId::monospace(sizes.text_size * 0.85);
+    let font = crate::fonts::value(11.0);
     let galley = ui
         .painter()
         .layout_no_wrap(db_number(state.max), font, color);
@@ -281,13 +307,19 @@ mod tests {
 
     #[test]
     fn the_scale_matches_the_design() {
-        assert_eq!(drop(0.0), 0.0, "0 dB at the top");
+        assert_eq!(drop(-3.0), 0.0, "+3 dB at the top");
+        let over = 3.0 * 53.5 / 24.0;
         assert!(
-            (drop(12.0) - 0.2675).abs() < 1e-4,
+            (drop(0.0) - over / (100.0 + over)).abs() < 1e-6,
+            "0 dB just under it"
+        );
+        let at_12 = (26.75 + over) / (100.0 + over);
+        assert!(
+            (drop(12.0) - at_12).abs() < 1e-4,
             "amber starts about a quarter down"
         );
         assert_eq!(drop(60.0), 1.0, "-60 dB at the bottom");
-        assert_eq!(drop_of(2.0), 0.0, "over 0 dB stays at the top");
+        assert_eq!(drop_of(2.0), 0.0, "over +3 dB stays at the top");
         assert_eq!(drop_of(0.0), 1.0, "silence at the bottom");
     }
 
